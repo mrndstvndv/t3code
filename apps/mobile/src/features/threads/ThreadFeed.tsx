@@ -540,6 +540,23 @@ function AssistantForkButton(props: {
   );
 }
 
+// Attachments carry no dimensions; remembering loaded sizes lets a reopened thread lay out
+// its images at their final height instead of growing rows after the feed is shown.
+const attachmentImageSizes = new Map<string, { readonly width: number; readonly height: number }>();
+const ATTACHMENT_IMAGE_SIZE_LIMIT = 500;
+
+function rememberAttachmentImageSize(
+  key: string,
+  size: { readonly width: number; readonly height: number },
+) {
+  attachmentImageSizes.delete(key);
+  attachmentImageSizes.set(key, { width: size.width, height: size.height });
+  if (attachmentImageSizes.size > ATTACHMENT_IMAGE_SIZE_LIMIT) {
+    const oldest = attachmentImageSizes.keys().next().value;
+    if (oldest !== undefined) attachmentImageSizes.delete(oldest);
+  }
+}
+
 function MessageImage(props: {
   readonly source: ComponentPropsWithRef<typeof ExpoImage>["source"];
   readonly className: string;
@@ -547,6 +564,7 @@ function MessageImage(props: {
   readonly height?: number;
   readonly accessibilityLabel: string;
   readonly handoff?: SentImageHandoff;
+  readonly knownSize?: { readonly width: number; readonly height: number };
   readonly onPress: () => void;
   readonly onLoad?: (size: { readonly width: number; readonly height: number }) => void;
   readonly onError?: () => void;
@@ -556,6 +574,7 @@ function MessageImage(props: {
   // Until it loads, assume a handed-off image is a photo larger than the bubble's caps.
   const size =
     loadedSize ??
+    props.knownSize ??
     (props.handoff ? { width: props.handoff.aspectRatio * 4096, height: 4096 } : null);
   const contentFit = props.maxWidth === undefined ? "cover" : "contain";
   const displaySize =
@@ -630,6 +649,8 @@ function MessageAttachmentImage(props: {
   const refreshAssetUrl = useRefreshAssetUrl(props.environmentId, resource);
   const retriedImage = useRef(false);
   const { handoff } = props;
+  const sizeKey = `${props.environmentId}:${props.attachmentId}`;
+  const knownSize = attachmentImageSizes.get(sizeKey);
   const source =
     uri !== null
       ? assetImageSource(props.environmentId, resource, uri)
@@ -643,7 +664,13 @@ function MessageAttachmentImage(props: {
         className={`${props.className} items-center justify-center`}
         style={
           props.maxWidth !== undefined
-            ? { width: Math.min(props.maxWidth, MARKDOWN_IMAGE_MAX_WIDTH), aspectRatio: 1.3 }
+            ? knownSize
+              ? resolveMarkdownImageDisplaySize({
+                  sourceWidth: knownSize.width,
+                  sourceHeight: knownSize.height,
+                  availableWidth: props.maxWidth,
+                })
+              : { width: Math.min(props.maxWidth, MARKDOWN_IMAGE_MAX_WIDTH), aspectRatio: 1.3 }
             : props.height !== undefined
               ? { height: props.height }
               : undefined
@@ -664,6 +691,7 @@ function MessageAttachmentImage(props: {
         height={props.height}
         accessibilityLabel={gt("Open {name}", { name: props.name })}
         {...handoffProps(handoff)}
+        {...(knownSize ? { knownSize } : {})}
         onPress={() =>
           props.onPressPreview(
             withGallery({
@@ -683,6 +711,7 @@ function MessageAttachmentImage(props: {
         }
         onLoad={(size) => {
           retriedImage.current = false;
+          rememberAttachmentImageSize(sizeKey, size);
           if (handoff)
             props.onImageLoad?.({ uri: handoff.uri, aspectRatio: size.width / size.height });
         }}
@@ -4167,14 +4196,23 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
   // still leave it hundreds of points short of the end; isAtEnd stays true through that.
   const settling = props.feed.length > 0 && landedListKey !== feedThreadKey;
   const landingFallback = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Android can report the list ready before its native scrollTo lands, so the end is only
+  // trusted once a native scroll event reaches it or the content fits without scrolling.
+  const nativeEndThreadKey = useRef<string | null>(null);
   const reportMetrics = (ready: boolean): boolean => {
     const state = listRef.current?.getState();
     if (!state) return false;
     let settled = !settling;
+    const atNativeEnd =
+      Platform.OS !== "android" ||
+      nativeEndThreadKey.current === feedThreadKey ||
+      state.contentLength <= state.scrollLength;
     if (
       settling &&
       ready &&
-      (state.distanceFromEnd <= 2 || !state.isFollowingEnd || props.jumpToMessageId)
+      ((state.distanceFromEnd <= 2 && atNativeEnd) ||
+        !state.isFollowingEnd ||
+        props.jumpToMessageId)
     ) {
       if (landingFallback.current !== null) {
         clearTimeout(landingFallback.current);
@@ -4191,9 +4229,13 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
   };
   const handleMetricsChange = () => reportMetrics(loadedListKey === feedThreadKey);
   const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
     reportHeaderMaterialVisibility(
-      event.nativeEvent.contentOffset.y + (usesNativeAutomaticInsets ? barInset : 0) > 6,
+      contentOffset.y + (usesNativeAutomaticInsets ? barInset : 0) > 6,
     );
+    if (settling && contentOffset.y + layoutMeasurement.height >= contentSize.height - 2) {
+      nativeEndThreadKey.current = feedThreadKey;
+    }
     handleMetricsChange();
   };
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the landing fallback timer when the feed unmounts

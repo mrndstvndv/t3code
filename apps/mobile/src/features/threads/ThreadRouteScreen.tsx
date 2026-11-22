@@ -105,6 +105,7 @@ import {
 import { useProjects } from "../../state/entities";
 import {
   projectThreadContentPresentation,
+  THREAD_CONTENT_READY,
   threadSyncStatusLabel,
 } from "./threadContentPresentation";
 import {
@@ -975,7 +976,7 @@ function ThreadRouteContent(
   // Queued creation displays its prompt before server creation; temporary not-found is expected.
   const contentPresentation =
     creationState !== null
-      ? { kind: "ready" as const }
+      ? THREAD_CONTENT_READY
       : projectThreadContentPresentation({
           hasDetail: selectedThreadDetail !== null,
           detailError: Option.getOrNull(selectedThreadDetailState.error),

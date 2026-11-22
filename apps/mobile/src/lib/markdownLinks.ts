@@ -295,3 +295,23 @@ export function resolveMarkdownInlineCodePresentation(
   const presentation = resolveMarkdownLinkPresentation(candidate);
   return presentation.kind === "file" ? presentation : null;
 }
+
+const INLINE_LINK_PATTERN =
+  /\]\(\s*(?:<([^>\n]+)>|([^\s()]+(?:\([^\s()]*\)[^\s()]*)*))(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+const AUTOLINK_PATTERN = /<((?:https?|mailto):[^\s<>]+)>/g;
+const BARE_URL_PATTERN = /(?<![(<\w])https?:\/\/[^\s<>()[\]]+[^\s<>()[\].,;:!?'"]/g;
+
+/** Link destinations in source order, so native link styling is known before the first layout. */
+export function markdownLinkUrls(markdown: string): ReadonlyArray<string> {
+  if (!markdown.includes("](") && !markdown.includes("://") && !markdown.includes("<mailto:")) {
+    return [];
+  }
+  const found: Array<[number, string]> = [];
+  for (const match of markdown.matchAll(INLINE_LINK_PATTERN)) {
+    const url = match[1] ?? match[2];
+    if (url) found.push([match.index, url]);
+  }
+  for (const match of markdown.matchAll(AUTOLINK_PATTERN)) found.push([match.index, match[1]!]);
+  for (const match of markdown.matchAll(BARE_URL_PATTERN)) found.push([match.index, match[0]]);
+  return [...new Set(found.sort((a, b) => a[0] - b[0]).map(([, url]) => url))];
+}

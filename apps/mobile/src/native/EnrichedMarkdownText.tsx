@@ -5,6 +5,7 @@ import {
   formatComposerContextReference,
 } from "@t3tools/shared/composerContextReferences";
 import { renderEnrichedNativeMarkdown } from "../lib/markdownDocument";
+import { markdownLinkUrls } from "../lib/markdownLinks";
 import { useGT, useLocale } from "gt-react-native";
 import { isValidElement, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { Platform, Share, StyleSheet, useWindowDimensions, View } from "react-native";
@@ -365,13 +366,13 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
       }),
     [props.markdown, fileEmbedLabel, fileEmbedCacheKey],
   );
-  const [parsedLinkUrls, setParsedLinkUrls] = useState<ReadonlyArray<string>>([]);
+  // Seeded from the source so the first native layout already has link pills and icons;
+  // waiting for onLinksChange re-wraps every linked row after it was measured.
+  const [parsedLinkUrls, setParsedLinkUrls] = useState(() => markdownLinkUrls(markdown));
   const onLinksChange = (links: MarkdownLinkOccurrence[]) => {
     const urls = [...new Set(links.map((link) => link.url))];
     setParsedLinkUrls((previous) =>
-      previous.length === urls.length && previous.every((url, index) => url === urls[index])
-        ? previous
-        : urls,
+      urls.every((url) => previous.includes(url)) ? previous : urls,
     );
   };
   const textLinkRegex = useMemo(

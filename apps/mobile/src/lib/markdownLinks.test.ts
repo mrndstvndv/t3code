@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveMarkdownLinkPresentation } from "./markdownLinks";
+import { markdownLinkUrls, resolveMarkdownLinkPresentation } from "./markdownLinks";
 
 describe("resolveMarkdownLinkPresentation", () => {
   it("opens relative directory links as workspace paths", () => {
@@ -84,5 +84,34 @@ describe("resolveMarkdownLinkPresentation", () => {
       kind: "link",
       href: null,
     });
+  });
+});
+
+describe("markdownLinkUrls", () => {
+  it.each([
+    ["plain text", "No links here.", []],
+    [
+      "inline links in source order, deduplicated",
+      "See [b](/repo/b.ts#L2), [a](https://a.dev/x) and [b again](/repo/b.ts#L2).",
+      ["/repo/b.ts#L2", "https://a.dev/x"],
+    ],
+    ["angle destinations and titles", '[doc](<docs/My File.md> "Title")', ["docs/My File.md"]],
+    [
+      "parentheses inside a destination",
+      "[wiki](https://en.wikipedia.org/wiki/Foo_(bar))",
+      ["https://en.wikipedia.org/wiki/Foo_(bar)"],
+    ],
+    [
+      "autolinks",
+      "Mail <mailto:me@example.com> or <https://example.com/a>.",
+      ["mailto:me@example.com", "https://example.com/a"],
+    ],
+    [
+      "bare URLs without trailing punctuation",
+      "Open https://example.com/path, then go.",
+      ["https://example.com/path"],
+    ],
+  ])("%s", (_name, markdown, expected) => {
+    expect(markdownLinkUrls(markdown)).toEqual(expected);
   });
 });

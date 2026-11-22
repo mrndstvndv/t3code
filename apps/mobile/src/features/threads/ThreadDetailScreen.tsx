@@ -588,6 +588,12 @@ function ThreadDetailBody(
   const columnMetrics = useNativeColumnLayoutMetrics();
   const nativeMetrics = usesNativeWorkspaceColumns ? columnMetrics : screenMetrics;
   const controlInsets = deriveBottomControlInsets(nativeMetrics);
+  const { left: contentSideInsetLeft, right: contentSideInsetRight } =
+    deriveContentSideInsets(nativeMetrics);
+  const contentSideInsets = useMemo(
+    () => ({ left: contentSideInsetLeft, right: contentSideInsetRight }),
+    [contentSideInsetLeft, contentSideInsetRight],
+  );
   const selectedThreadKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
   const childThreadInputs = useChildThreadInputs({
     environmentId: props.environmentId,
@@ -1632,7 +1638,7 @@ function ThreadDetailBody(
                   }
                   contentMaxWidth={contentMaxWidth}
                   historyControls={props.historyControls}
-                  contentSideInsets={deriveContentSideInsets(nativeMetrics)}
+                  contentSideInsets={contentSideInsets}
                   layoutVariant={layoutVariant}
                   usesAutomaticContentInsets={props.usesAutomaticContentInsets}
                   onHeaderMaterialVisibilityChange={props.onHeaderMaterialVisibilityChange}
