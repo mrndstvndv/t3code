@@ -164,6 +164,16 @@ function toolCallHasLines(lines: ReturnType<typeof toolCallLines>): boolean {
   return lines.command !== null || lines.args !== null || lines.argsText !== null;
 }
 
+function dynamicToolHasInputDetail(args: unknown): boolean {
+  if (isRecord(args) && !isSummarizedValue(args)) {
+    for (const key of Object.keys(args)) {
+      if (args[key] !== undefined) return true;
+    }
+    return false;
+  }
+  return toolCallHasLines(toolCallLines({ args }));
+}
+
 const LIVE_TURN_ITEM_STATUSES: ReadonlySet<OrchestrationV2TurnItem["status"]> = new Set([
   "idle",
   "pending",
@@ -260,7 +270,7 @@ export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
       return item.text.trim().length > 0;
     case "command_execution":
       return (
-        toolCallLines({ command: item.input }).command !== null ||
+        item.input.trim().length > 0 ||
         item.outputOmitted === true ||
         Boolean(item.output?.trim()) ||
         (item.exitCode !== undefined && item.exitCode !== 0)
@@ -275,7 +285,7 @@ export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
     case "web_search":
       return (item.results?.length ?? 0) > 0 || (item.patterns?.length ?? 0) > 0;
     case "dynamic_tool":
-      return item.outputOmitted === true || toolCallHasLines(toolCallLines({ args: item.input }));
+      return item.outputOmitted === true || dynamicToolHasInputDetail(item.input);
     case "approval_request":
       return Boolean(item.prompt?.trim());
     case "user_input_request":

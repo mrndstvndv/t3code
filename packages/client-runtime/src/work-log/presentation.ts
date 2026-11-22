@@ -142,6 +142,7 @@ function workEntryToolName(
   entry: Pick<WorkLogPresentationEntry, "label" | "toolTitle" | "toolData" | "structuredPayload">,
 ): string | undefined {
   const item = entry.structuredPayload;
+  if (item !== undefined && item.type !== "dynamic_tool") return undefined;
   if (item?.type === "dynamic_tool" && item.toolName) return item.toolName;
   const data = asRecord(entry.toolData);
   if (typeof data?.server === "string" && typeof data.tool === "string") {

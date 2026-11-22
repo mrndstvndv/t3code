@@ -69,7 +69,11 @@ import {
 } from "../lib/composerImages";
 import { retainComposerAttachmentFileForPreview } from "../lib/composerAttachmentPreviewRetention";
 import { scopedThreadKey } from "../lib/scopedEntities";
-import { buildThreadFeed, createThreadFeedCache } from "../lib/threadActivity";
+import {
+  buildThreadFeed,
+  createThreadFeedCache,
+  getSharedThreadFeedCache,
+} from "../lib/threadActivity";
 import {
   acknowledgedThreadMessagesAtom,
   pruneCaughtUpAcknowledgedThreadMessages,
@@ -304,7 +308,9 @@ export function useThreadComposerState(input: {
   // detail is usually present but empty during a worktree checkout, so this
   // cannot be an either/or with the loaded messages.
   const pendingCreationMessage = selectedThreadCreation?.message ?? null;
-  const [feedCache] = useState(createThreadFeedCache);
+  const [fallbackFeedCache] = useState(createThreadFeedCache);
+  const feedCache =
+    selectedThreadKey === null ? fallbackFeedCache : getSharedThreadFeedCache(selectedThreadKey);
   const selectedThreadFeed = (() => {
     const pendingCreation =
       pendingCreationMessage !== null &&

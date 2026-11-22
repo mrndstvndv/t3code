@@ -85,6 +85,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -149,6 +150,7 @@ import { editPendingThreadMessage } from "../../state/edit-pending-thread-messag
 import { environmentCatalog } from "../../connection/catalog";
 import { deviceEnvironment } from "../../state/device";
 import { useEnvironmentQuery } from "../../state/query";
+import { useScreenTransitionSettled } from "../../lib/useScreenTransitionSettled";
 import { threadDevicePreviews } from "../devices/threadDevicePreviews";
 import { ThreadBrowserFloat } from "../browser/ThreadBrowserFloat";
 import { useThreadServerBrowserTabs } from "../../state/preview";
@@ -354,6 +356,8 @@ const USAGE_LIMITS_PANEL_GAP = 12;
 const FEED_END_GAP = 12;
 const USAGE_LIMITS_PANEL_MIN_HEIGHT = 44;
 
+const EMPTY_STATUS_LINES: ReadonlyArray<ThreadStatusLineModel> = [];
+
 const USER_INPUT_TOGGLE_TIMING = {
   duration: USER_INPUT_TOGGLE_DURATION_MS,
   easing: Easing.out(Easing.cubic),
@@ -392,6 +396,80 @@ const COMPOSER_HEIGHT_SETTLE_MS = 220;
 const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
   Atom.withLabel("mobile-thread-run-stop:empty"),
 );
+
+function useThreadDetailFeedActions(input: {
+  readonly pendingMessageEditBlocked: boolean;
+  readonly selectedThreadKey: string;
+  readonly threadScope: React.RefObject<AbortController>;
+  readonly composerEditorRef: React.RefObject<ComposerEditorHandle | null>;
+  readonly canCiteAssistantText: boolean;
+  readonly composerDraftKey: string | null;
+  readonly onChangeDraftMessage: (value: string) => void;
+}) {
+  const gt = useGT();
+  const handleEditPendingMessage = async (message: QueuedThreadMessage) => {
+    if (input.pendingMessageEditBlocked) return;
+    const scope = input.threadScope.current.signal;
+    const edited = await settlePromise(() => editPendingThreadMessage(message));
+    if (AsyncResult.isFailure(edited)) {
+      const error = squashAtomCommandFailure(edited);
+      Dialog.alert(
+        gt("Could not edit message"),
+        errorDisplayMessage(error, m) ?? gt("Please try again."),
+      );
+      return;
+    }
+    if (
+      edited.value &&
+      !scope.aborted &&
+      input.selectedThreadKey === scopedThreadKey(message.environmentId, message.threadId)
+    ) {
+      input.composerEditorRef.current?.focus();
+    }
+  };
+
+  const handleCiteAssistantText = (citation: AssistantCitation) => {
+    if (!input.canCiteAssistantText || input.composerDraftKey === null) return;
+    const target = captureComposerDraftInsertion(input.composerDraftKey);
+    const prefix = target.start > 0 && !/\s/.test(target.text[target.start - 1]!) ? " " : "";
+    const value = `${prefix}${serializeAssistantCitation(citation)} `;
+    const text = target.text.slice(0, target.start) + value + target.text.slice(target.end);
+    if (!assistantCitationDraftWithinLimit(text)) {
+      Dialog.alert(
+        gt("Could not add quote"),
+        gt(
+          "This quote would make the message too long to send. Shorten the draft or select less text.",
+        ),
+      );
+      return;
+    }
+    insertComposerDraftText(input.composerDraftKey, value, target);
+    input.composerEditorRef.current?.focus();
+  };
+
+  const handleUseArtifactTemplate = (template: CodexArtifactTemplate) => {
+    const draftMessage =
+      input.composerDraftKey === null ? "" : getComposerDraftSnapshot(input.composerDraftKey).text;
+    const nextDraft = appendCodexArtifactTemplateUsePrompt(draftMessage, template);
+    if (nextDraft !== draftMessage) input.onChangeDraftMessage(nextDraft);
+    requestAnimationFrame(() => {
+      input.composerEditorRef.current?.focus();
+      input.composerEditorRef.current?.setSelection({
+        start: nextDraft.length,
+        end: nextDraft.length,
+      });
+    });
+  };
+
+  const handleJumpedToMessage = () => finishThreadMessageJump(input.selectedThreadKey);
+
+  return {
+    handleEditPendingMessage,
+    handleCiteAssistantText,
+    handleUseArtifactTemplate,
+    handleJumpedToMessage,
+  };
+}
 
 // Anchors, the submitted message, follow state and pending scrolls belong to
 // one thread, so the body remounts when the thread changes.
@@ -434,8 +512,11 @@ function ThreadDetailBody(
   const openInspector = useOpenThreadInspector();
   const { session: voiceInputSession } = useGlobalVoiceInput();
   const reportedModelSelection = useThreadReportedModelSelection(props.selectedThreadDetailRef);
+  const transitionSettled = useScreenTransitionSettled();
   const deviceState = useEnvironmentQuery(
-    deviceEnvironment.state({ environmentId: props.environmentId, input: {} }),
+    transitionSettled
+      ? deviceEnvironment.state({ environmentId: props.environmentId, input: {} })
+      : null,
   );
   const devicePreviews = threadDevicePreviews(deviceState.data, props.selectedThread.id);
   const openDevicePreview = () => {
@@ -456,7 +537,9 @@ function ThreadDetailBody(
     environmentId: props.environmentId,
     threadId: props.selectedThread.id,
     enabled:
-      !props.draftMode && props.serverConfig?.environment.capabilities.serverBrowser === true,
+      transitionSettled &&
+      !props.draftMode &&
+      props.serverConfig?.environment.capabilities.serverBrowser === true,
   });
   const openBrowserPreview = (tabId?: string) => {
     Keyboard.dismiss();
@@ -810,7 +893,13 @@ function ThreadDetailBody(
       },
     };
   })();
-  const statusLines = [backgroundLine, lifecycleLine].filter((line) => line !== null);
+  const statusLines = useMemo(
+    () =>
+      backgroundLine === null && lifecycleLine === null
+        ? EMPTY_STATUS_LINES
+        : [backgroundLine, lifecycleLine].filter((line) => line !== null),
+    [backgroundLine, lifecycleLine],
+  );
   const floatingStatus = ((): FloatingWorkingStatus | null => {
     const connectionStatus = connectionFloatingStatus(
       {
@@ -1389,27 +1478,6 @@ function ThreadDetailBody(
     return messageId;
   };
 
-  const handleEditPendingMessage = async (message: QueuedThreadMessage) => {
-    if (pendingMessageEditBlocked) return;
-    const scope = threadScope.current.signal;
-    const edited = await settlePromise(() => editPendingThreadMessage(message));
-    if (AsyncResult.isFailure(edited)) {
-      const error = squashAtomCommandFailure(edited);
-      Dialog.alert(
-        gt("Could not edit message"),
-        errorDisplayMessage(error, m) ?? gt("Please try again."),
-      );
-      return;
-    }
-    if (
-      edited.value &&
-      !scope.aborted &&
-      selectedThreadKey === scopedThreadKey(message.environmentId, message.threadId)
-    ) {
-      composerEditorRef.current?.focus();
-    }
-  };
-
   const collapseComposer = () => {
     composerEditorRef.current?.blur();
   };
@@ -1424,35 +1492,20 @@ function ThreadDetailBody(
       voiceInputSession.ownerKey === props.composerDraftKey &&
       voiceInputBlocksSubmission(voiceInputSession.controller.currentState)
     );
-  const handleCiteAssistantText = (citation: AssistantCitation) => {
-    if (!canCiteAssistantText || props.composerDraftKey === null) return;
-    const target = captureComposerDraftInsertion(props.composerDraftKey);
-    const prefix = target.start > 0 && !/\s/.test(target.text[target.start - 1]!) ? " " : "";
-    const value = `${prefix}${serializeAssistantCitation(citation)} `;
-    const text = target.text.slice(0, target.start) + value + target.text.slice(target.end);
-    if (!assistantCitationDraftWithinLimit(text)) {
-      Dialog.alert(
-        gt("Could not add quote"),
-        gt(
-          "This quote would make the message too long to send. Shorten the draft or select less text.",
-        ),
-      );
-      return;
-    }
-    insertComposerDraftText(props.composerDraftKey, value, target);
-    composerEditorRef.current?.focus();
-  };
-
-  const handleUseArtifactTemplate = (template: CodexArtifactTemplate) => {
-    const draftMessage =
-      props.composerDraftKey === null ? "" : getComposerDraftSnapshot(props.composerDraftKey).text;
-    const nextDraft = appendCodexArtifactTemplateUsePrompt(draftMessage, template);
-    if (nextDraft !== draftMessage) props.onChangeDraftMessage(nextDraft);
-    requestAnimationFrame(() => {
-      composerEditorRef.current?.focus();
-      composerEditorRef.current?.setSelection({ start: nextDraft.length, end: nextDraft.length });
-    });
-  };
+  const {
+    handleEditPendingMessage,
+    handleCiteAssistantText,
+    handleUseArtifactTemplate,
+    handleJumpedToMessage,
+  } = useThreadDetailFeedActions({
+    pendingMessageEditBlocked,
+    selectedThreadKey,
+    threadScope,
+    composerEditorRef,
+    canCiteAssistantText,
+    composerDraftKey: props.composerDraftKey,
+    onChangeDraftMessage: props.onChangeDraftMessage,
+  });
 
   const handleScrollToEnd = () => {
     void Haptics.selectionAsync();
@@ -1566,7 +1619,7 @@ function ThreadDetailBody(
                   freeze={freeze}
                   anchorMessageId={anchorMessageId}
                   jumpToMessageId={jumpMessageLoaded ? jumpMessageId : null}
-                  onJumpedToMessage={() => finishThreadMessageJump(selectedThreadKey)}
+                  onJumpedToMessage={handleJumpedToMessage}
                   contentInsetEndAdjustment={combinedContentInsetEndAdjustment}
                   keyboardOffset={composerKeyboardOffset}
                   sendingWithKeyboard={sendingWithKeyboard}

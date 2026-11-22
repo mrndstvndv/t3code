@@ -69,6 +69,10 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
       budget.exceeded = true;
       return { failed: false };
     }
+    const trimmed = value.trimStart();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+      return { failed: false };
+    }
     const bytes = encoder.encode(value).byteLength;
     if (bytes > budget.remainingBytes) {
       budget.exceeded = true;
@@ -76,7 +80,7 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
     }
     budget.remainingBytes -= bytes;
     try {
-      return readResult(JSON.parse(value), budget, depth + 1);
+      return readResult(JSON.parse(trimmed), budget, depth + 1);
     } catch {
       return { failed: false };
     }
@@ -258,6 +262,16 @@ export function mcpAppFromToolItem(item: {
   readonly toolName: string | null | undefined;
   readonly output?: unknown;
 }): McpAppReference | undefined {
+  if (
+    typeof item.toolName !== "string" ||
+    (!item.toolName.includes(".") && !item.toolName.startsWith("mcp__")) ||
+    item.output == null
+  ) {
+    return undefined;
+  }
+  if (typeof item.output === "string" && !item.output.includes(MCP_APP_OUTPUT_KEY)) {
+    return undefined;
+  }
   const app = compactDynamicToolOutput(item.output)?.[MCP_APP_OUTPUT_KEY];
   return app !== undefined &&
     (item.toolName === `${app.server}.${app.tool}` ||

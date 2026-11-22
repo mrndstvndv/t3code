@@ -511,6 +511,86 @@ export function markdownForNativeRendering(markdown: string, fileLink: RegExp): 
   return transformNativeMarkdown(markdownForNativeParsing(markdown), fileLink, true);
 }
 
+const EMPTY_FILE_HREFS: ReadonlySet<string> = new Set();
+const NATIVE_MARKDOWN_CACHE_MAX_ENTRIES = 256;
+const NATIVE_MARKDOWN_CACHE_MAX_CHARS = 250_000;
+
+export interface RenderedNativeMarkdown {
+  readonly markdown: string;
+  readonly fileHrefs: ReadonlySet<string>;
+}
+
+const nativeMarkdownCache = new Map<string, RenderedNativeMarkdown>();
+
+function getCachedNativeMarkdown(key: string): RenderedNativeMarkdown | undefined {
+  const cached = nativeMarkdownCache.get(key);
+  if (cached === undefined) return undefined;
+  nativeMarkdownCache.delete(key);
+  nativeMarkdownCache.set(key, cached);
+  return cached;
+}
+
+function setCachedNativeMarkdown(key: string, value: RenderedNativeMarkdown): void {
+  if (key.length > NATIVE_MARKDOWN_CACHE_MAX_CHARS) return;
+  if (nativeMarkdownCache.has(key)) {
+    nativeMarkdownCache.delete(key);
+  } else if (nativeMarkdownCache.size >= NATIVE_MARKDOWN_CACHE_MAX_ENTRIES) {
+    const oldestKey = nativeMarkdownCache.keys().next().value;
+    if (oldestKey !== undefined) nativeMarkdownCache.delete(oldestKey);
+  }
+  nativeMarkdownCache.set(key, value);
+}
+
+function mayContainMarkdownImageSyntax(markdown: string): boolean {
+  return (
+    markdown.includes("![") ||
+    /<img\b/i.test(markdown) ||
+    /!(?:`|\.{1,2}[\\/]|~[\\/]|\/|[A-Za-z]:[\\/])/.test(markdown)
+  );
+}
+
+/**
+ * Prepares authored Markdown for `react-native-enriched-markdown`, using a single-pass
+ * transform when no image/file embeds can exist and caching results in a bounded LRU.
+ */
+export function renderEnrichedNativeMarkdown(
+  markdown: string,
+  fileLink: RegExp,
+  options?: {
+    readonly fileEmbedLabel?: (href: string, standalone: boolean) => string | null;
+    readonly cacheScope?: string;
+  },
+): RenderedNativeMarkdown {
+  const fileEmbedLabel = options?.fileEmbedLabel;
+  if (!fileEmbedLabel || !mayContainMarkdownImageSyntax(markdown)) {
+    const cacheKey = `g:${fileLink.source}\u0000${markdown}`;
+    const cached = getCachedNativeMarkdown(cacheKey);
+    if (cached !== undefined) return cached;
+    const result: RenderedNativeMarkdown = {
+      markdown: markdownWithTextDirection(markdownForNativeRendering(markdown, fileLink)),
+      fileHrefs: EMPTY_FILE_HREFS,
+    };
+    setCachedNativeMarkdown(cacheKey, result);
+    return result;
+  }
+
+  const cacheScope = options.cacheScope;
+  const cacheKey = cacheScope ? `s:${fileLink.source}\u0000${cacheScope}\u0000${markdown}` : null;
+  if (cacheKey !== null) {
+    const cached = getCachedNativeMarkdown(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+
+  const content = markdownWithInlineFileLinks(markdownForNativeParsing(markdown), fileLink);
+  const files = markdownWithFileEmbeds(content, fileEmbedLabel);
+  const result: RenderedNativeMarkdown = {
+    markdown: markdownWithTextDirection(markdownWithTableBreaks(files.markdown)),
+    fileHrefs: files.fileHrefs,
+  };
+  if (cacheKey !== null) setCachedNativeMarkdown(cacheKey, result);
+  return result;
+}
+
 /** Native media slots only cover standalone images; nested file embeds must become links. */
 export function markdownWithFileEmbeds(
   markdown: string,

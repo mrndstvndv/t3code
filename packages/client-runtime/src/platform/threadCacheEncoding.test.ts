@@ -112,13 +112,18 @@ describe("cooperative thread cache encoding", () => {
     }),
   );
 
-  it.effect("round-trips the compact format", () =>
+  it.effect("round-trips the compact format across custom chunk sizes", () =>
     Effect.gen(function* () {
       const projection = projectionWith(40);
-      const encoded = yield* makeStoredThreadSnapshotEncoder({ format: "compact" })(
+      const defaultEncoded = yield* makeStoredThreadSnapshotEncoder({ format: "compact" })(
         stored(projection),
       );
-      const decoded = yield* decodeStoredThreadSnapshot(Option.getOrThrow(encoded));
+      const smallChunkEncoded = yield* makeStoredThreadSnapshotEncoder({
+        format: "compact",
+        rowsPerChunk: 8,
+      })(stored(projection));
+      expect(smallChunkEncoded).toEqual(defaultEncoded);
+      const decoded = yield* decodeStoredThreadSnapshot(Option.getOrThrow(smallChunkEncoded));
       expect(decoded.snapshot.projection).toEqual(projection);
     }),
   );

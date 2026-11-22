@@ -132,6 +132,7 @@ export const COMPOSER_COLLAPSED_CHROME = 60;
 export const THREAD_COMPOSER_BOTTOM_GUTTER = COMPOSER_BOTTOM_GUTTER;
 
 const NO_MACHINES: ReadonlyArray<ComposerEnvironmentCandidate> = [];
+const EMPTY_MODEL_OPTIONS: ReturnType<typeof buildModelOptions> = [];
 
 export interface ThreadComposerProps {
   readonly isDraft?: boolean;
@@ -413,23 +414,27 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     return report !== null;
   };
 
-  const mentionableEnvironments = useMentionableEnvironments();
+  const commandMenuActive = isFocused;
+  const mentionableEnvironments = useMentionableEnvironments(commandMenuActive);
   // Mentions name any model for the agent, so they aren't limited to models this thread can switch to.
-  const mentionModelOptions = buildModelOptions(
-    props.serverConfig,
-    currentModelSelection,
-    undefined,
-    props.selectedThread.projectId,
-  );
+  const mentionModelOptions = commandMenuActive
+    ? buildModelOptions(
+        props.serverConfig,
+        currentModelSelection,
+        undefined,
+        props.selectedThread.projectId,
+      )
+    : EMPTY_MODEL_OPTIONS;
   const composerMenu = useComposerCommandMenu({
     draftMessage: draftMessage,
     ownerKey: composerDraftKey,
     environmentId: props.environmentId,
-    threadShells: useVisibleThreadShells(),
-    environments: offersLinkedEnvironments(props.serverConfig)
-      ? mentionableEnvironments
-      : NO_MACHINES,
-    linkedEnvironments: useLinkedEnvironments(props.environmentId),
+    threadShells: useVisibleThreadShells(commandMenuActive),
+    environments:
+      commandMenuActive && offersLinkedEnvironments(props.serverConfig)
+        ? mentionableEnvironments
+        : NO_MACHINES,
+    linkedEnvironments: useLinkedEnvironments(commandMenuActive ? props.environmentId : null),
     currentThreadId: props.selectedThread.id,
     projectCwd: props.projectCwd,
     pullRequestProjectId: props.serverConfig ? (project?.id ?? null) : null,
@@ -438,6 +443,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     selectedProviderStatus,
     hasThread: !props.isDraft,
     hasCompactableConversation: props.hasCompactableConversation,
+    enabled: commandMenuActive,
     onChangeDraftMessage: props.onChangeDraftMessage,
     offersUsageLimits: usageLimitsOffered,
     onUsageLimits:

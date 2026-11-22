@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   markdownForNativeRendering,
   markdownHtmlContent,
   markdownWithHtml,
   markdownWithFileEmbeds,
   parseMarkdownDocument,
+  renderEnrichedNativeMarkdown,
   type MarkdownNode,
 } from "./markdownDocument";
 import { markdownImageSources } from "./markdownImageSources";
@@ -406,4 +407,58 @@ it("keeps backslashes in drive paths in mobile Markdown prose", () => {
   expect(parseMarkdownDocument(String.raw`${path} Then \*this\*.`).children).toMatchObject([
     { type: "paragraph", children: [{ type: "text", value: `${path} Then *this*.` }] },
   ]);
+});
+
+describe("renderEnrichedNativeMarkdown caching and fast path", () => {
+  it("skips fileEmbedLabel and shares cached output when no image or embed syntax exists", () => {
+    const source = "Check `src/math.ts:2`\n| A |\n|---|\n| 1 |";
+    const fileEmbedLabel = vi.fn(() => "unused");
+
+    const first = renderEnrichedNativeMarkdown(source, ENRICHED_INLINE_FILE_LINK_REGEX, {
+      fileEmbedLabel,
+      cacheScope: "env-1\u0000thread-1\u0000/repo",
+    });
+    const second = renderEnrichedNativeMarkdown(source, ENRICHED_INLINE_FILE_LINK_REGEX, {
+      fileEmbedLabel,
+      cacheScope: "env-2\u0000thread-2\u0000/other",
+    });
+    const third = renderEnrichedNativeMarkdown(source, ENRICHED_INLINE_FILE_LINK_REGEX);
+
+    expect(fileEmbedLabel).not.toHaveBeenCalled();
+    expect(first.fileHrefs.size).toBe(0);
+    expect(first.markdown).toBe(
+      markdownForNativeRendering(source, ENRICHED_INLINE_FILE_LINK_REGEX),
+    );
+    expect(second).toBe(first);
+    expect(third).toBe(first);
+  });
+
+  it("caches file-embed rewrites per cacheScope without cross-scope collisions", () => {
+    const source = "Download ![sheet](./report.csv)";
+    const labelA = vi.fn(() => "report-a.csv");
+    const labelB = vi.fn(() => "report-b.csv");
+    const labelC = vi.fn(() => "report-c.csv");
+
+    const firstA = renderEnrichedNativeMarkdown(source, ENRICHED_INLINE_FILE_LINK_REGEX, {
+      fileEmbedLabel: labelA,
+      cacheScope: "env-1\u0000thread-a\u0000/repo-a",
+    });
+    const secondA = renderEnrichedNativeMarkdown(source, ENRICHED_INLINE_FILE_LINK_REGEX, {
+      fileEmbedLabel: labelA,
+      cacheScope: "env-1\u0000thread-a\u0000/repo-a",
+    });
+    const scopedB = renderEnrichedNativeMarkdown(source, ENRICHED_INLINE_FILE_LINK_REGEX, {
+      fileEmbedLabel: labelB,
+      cacheScope: "env-1\u0000thread-b\u0000/repo-b",
+    });
+    const unscopedC = renderEnrichedNativeMarkdown(source, ENRICHED_INLINE_FILE_LINK_REGEX, {
+      fileEmbedLabel: labelC,
+    });
+
+    expect(labelA).toHaveBeenCalledTimes(1);
+    expect(secondA).toBe(firstA);
+    expect(firstA.markdown).toContain("[report-a.csv]");
+    expect(scopedB.markdown).toContain("[report-b.csv]");
+    expect(unscopedC.markdown).toContain("[report-c.csv]");
+  });
 });

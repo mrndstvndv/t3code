@@ -27,6 +27,7 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as MobileDatabase from "../persistence/mobile-database";
+import { beginCacheWritePause } from "../lib/cacheWriteGate";
 import { make } from "./environment-cache-store";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
@@ -701,6 +702,84 @@ describe("mobile SQLite environment cache store", () => {
 
       expect(yield* store.loadVcsRefs(ENVIRONMENT_ID, "/repo")).toEqual(Option.none());
       expect(memory.removed).toEqual([id]);
+    }),
+  );
+
+  it.effect(
+    "skips database loadCache calls for uncached threads when key listing is available",
+    () =>
+      Effect.gen(function* () {
+        const memory = makeDatabase();
+        let loadCacheCalls = 0;
+        const indexedDatabase = MobileDatabase.MobileDatabase.of({
+          ...memory.database,
+          loadCache: (environmentId, kind, cacheKey) => {
+            loadCacheCalls += 1;
+            return memory.database.loadCache(environmentId, kind, cacheKey);
+          },
+          listCacheKeys: (kind) =>
+            Effect.sync(() =>
+              [...memory.values.keys()]
+                .map((entry) => entry.split(":"))
+                .filter(([, entryKind]) => entryKind === kind)
+                .map(([environmentId, , cacheKey]) => ({
+                  environmentId: EnvironmentId.make(environmentId!),
+                  cacheKey: cacheKey!,
+                })),
+            ),
+        });
+        const store = yield* make().pipe(
+          Effect.provideService(MobileDatabase.MobileDatabase, indexedDatabase),
+        );
+
+        expect(yield* store.loadThread(ENVIRONMENT_ID, THREAD_ID)).toEqual(Option.none());
+        expect(loadCacheCalls).toBe(0);
+
+        yield* store.saveThread(ENVIRONMENT_ID, THREAD_SNAPSHOT);
+        expect(Option.getOrThrow(yield* store.loadThread(ENVIRONMENT_ID, THREAD_ID))).toEqual(
+          THREAD_SNAPSHOT,
+        );
+        expect(loadCacheCalls).toBe(1);
+
+        yield* store.removeThread(ENVIRONMENT_ID, THREAD_ID);
+        expect(yield* store.loadThread(ENVIRONMENT_ID, THREAD_ID)).toEqual(Option.none());
+        expect(loadCacheCalls).toBe(1);
+
+        yield* store.saveThread(ENVIRONMENT_ID, THREAD_SNAPSHOT);
+        yield* store.clear(ENVIRONMENT_ID);
+        expect(yield* store.loadThread(ENVIRONMENT_ID, THREAD_ID)).toEqual(Option.none());
+        expect(loadCacheCalls).toBe(1);
+      }),
+  );
+
+  it.effect("defers background cache writes while a thread-open pause is active", () =>
+    Effect.gen(function* () {
+      const memory = makeDatabase();
+      const store = yield* make().pipe(
+        Effect.provideService(MobileDatabase.MobileDatabase, memory.database),
+      );
+      const id = cacheId(ENVIRONMENT_ID, "thread", THREAD_ID);
+      const release = beginCacheWritePause(5_000);
+      try {
+        let completed = false;
+        const writeFiber = yield* store.saveThread(ENVIRONMENT_ID, THREAD_SNAPSHOT).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              completed = true;
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        expect(memory.values.has(id)).toBe(false);
+        expect(completed).toBe(false);
+
+        release();
+        yield* Fiber.join(writeFiber);
+        expect(completed).toBe(true);
+        expect(memory.values.has(id)).toBe(true);
+      } finally {
+        release();
+      }
     }),
   );
 });

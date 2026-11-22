@@ -240,6 +240,7 @@ export function FileMarkdownPreview(props: {
       <View className="mx-auto w-full max-w-[760px]">
         <SelectableMarkdownText
           markdown={maskMarkdownFrontmatter(props.markdown)}
+          fileEmbedCacheKey={`${props.environmentId}\u0000${props.threadId ?? ""}\u0000${markdownDirectory ?? ""}\u0000${props.captured ? "1" : "0"}`}
           fileEmbedLabel={(href) =>
             markdownFileEmbedLabel(
               href,

@@ -129,9 +129,11 @@ export function makeStoredThreadSnapshotEncoder(options: {
   readonly format: "full" | "compact";
   readonly yieldToHost?: Effect.Effect<void>;
   readonly maxJsonLength?: number;
+  readonly rowsPerChunk?: number;
 }) {
   const yieldToHost = options.yieldToHost ?? yieldToHostTimer;
   const maxJsonLength = options.maxJsonLength ?? THREAD_CACHE_MAX_JSON_LENGTH;
+  const rowsPerChunk = Math.max(1, Math.floor(options.rowsPerChunk ?? ROWS_PER_CHUNK));
   const encodedTurnItems = new WeakMap<object, EncodedRow>();
   const encodedVisibleRows = new WeakMap<object, EncodedRow>();
 
@@ -163,7 +165,7 @@ export function makeStoredThreadSnapshotEncoder(options: {
           const cached = cache.get(row);
           if (cached === undefined) misses.push(row);
           else length += cached.length;
-          if (misses.length === ROWS_PER_CHUNK) yield* encodeMisses;
+          if (misses.length >= rowsPerChunk) yield* encodeMisses;
           if (length > maxJsonLength) return undefined;
         }
         if (misses.length > 0) yield* encodeMisses;

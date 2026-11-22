@@ -16,6 +16,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
+import { beginCacheWritePause } from "../lib/cacheWriteGate";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { appAtomRegistry } from "./atom-registry";
 import {
@@ -71,12 +72,21 @@ export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
 
 // Long enough for the opened screen to subscribe; its subscription keeps the thread after this.
 const OPENING_THREAD_HOLD_MS = 3_000;
+const OPENING_CACHE_PAUSE_MS = 600;
+let releasePreloadCacheWritePause: (() => void) | null = null;
+
+export function releaseOpeningCacheWritePause() {
+  releasePreloadCacheWritePause?.();
+  releasePreloadCacheWritePause = null;
+}
 
 /**
  * Starts loading a thread being opened before its screen renders and subscribes, which
  * otherwise waits for navigation to commit.
  */
 export function startOpeningEnvironmentThread(environmentId: EnvironmentId, threadId: ThreadId) {
+  releasePreloadCacheWritePause?.();
+  releasePreloadCacheWritePause = beginCacheWritePause(OPENING_CACHE_PAUSE_MS);
   // A thread whose creation is still queued would load as not found and stay deleted;
   // the opened screen loads it once creation is delivered.
   const { detailRef } = selectThreadCreationDetail({

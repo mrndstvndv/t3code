@@ -114,6 +114,9 @@ function presentation(
     : undefined;
 }
 
+export const EMPTY_LINK_VARIANTS: NonNullable<MarkdownStyle["linkVariants"]> = {};
+export const EMPTY_LINK_PILL_CONTENT: Record<string, LinkPillContent> = {};
+
 export function useEnrichedLinkVariants(
   urls: ReadonlyArray<string>,
   props: SelectableMarkdownTextProps,
@@ -121,7 +124,9 @@ export function useEnrichedLinkVariants(
 ) {
   const { linkCustomization, skills, models, textStyle, fileEmbedLabel } = props;
   const theme = useUniwindTheme();
+  const hasUrls = urls.length > 0;
   const links = useMemo(() => {
+    if (!hasUrls) return null;
     const byUrl = new Map<string, MarkdownLinkCustomization>();
     for (const url of urls) {
       if (byUrl.has(url)) continue;
@@ -136,56 +141,62 @@ export function useEnrichedLinkVariants(
       if (value) byUrl.set(url, value);
     }
     return byUrl;
-  }, [urls, linkCustomization, skills, models, textStyle, fileHrefs, fileEmbedLabel]);
+  }, [hasUrls, urls, linkCustomization, skills, models, textStyle, fileHrefs, fileEmbedLabel]);
   const chipForegrounds = useMemo(
     () =>
-      new Map(
-        [...links].map(([url, link]) => [
-          url,
-          link.chip
-            ? (contextChipAccent(link.chip.accent, theme, textStyle.color) ?? textStyle.color)
-            : undefined,
-        ]),
-      ),
+      links === null
+        ? null
+        : new Map(
+            [...links].map(([url, link]) => [
+              url,
+              link.chip
+                ? (contextChipAccent(link.chip.accent, theme, textStyle.color) ?? textStyle.color)
+                : undefined,
+            ]),
+          ),
     [links, textStyle, theme],
   );
   const linkVariants = useMemo<MarkdownStyle["linkVariants"]>(
     () =>
-      Object.fromEntries(
-        [...links].map(([url, link]) => {
-          const chipForeground = chipForegrounds.get(url);
-          return [
-            enrichedLinkVariantPattern(url),
-            {
-              pill: {
-                borderColor: "transparent",
-                borderWidth: 0,
-                borderRadius: 6,
-                paddingHorizontal: 5,
-                paddingVertical: 2,
-              },
-              fontFamily: chipForeground ? FONT_FAMILIES.medium : textStyle.fontFamily,
-              color: chipForeground ?? link.color ?? textStyle.fileTextColor,
-              underline: false,
-              backgroundColor: "transparent",
-            },
-          ];
-        }),
-      ),
+      links === null || chipForegrounds === null
+        ? EMPTY_LINK_VARIANTS
+        : Object.fromEntries(
+            [...links].map(([url, link]) => {
+              const chipForeground = chipForegrounds.get(url);
+              return [
+                enrichedLinkVariantPattern(url),
+                {
+                  pill: {
+                    borderColor: "transparent",
+                    borderWidth: 0,
+                    borderRadius: 6,
+                    paddingHorizontal: 5,
+                    paddingVertical: 2,
+                  },
+                  fontFamily: chipForeground ? FONT_FAMILIES.medium : textStyle.fontFamily,
+                  color: chipForeground ?? link.color ?? textStyle.fileTextColor,
+                  underline: false,
+                  backgroundColor: "transparent",
+                },
+              ];
+            }),
+          ),
     [chipForegrounds, links, textStyle],
   );
   const linkPillContent = useMemo<Record<string, LinkPillContent>>(
     () =>
-      Object.fromEntries(
-        [...links].map(([url, link]) => [
-          url,
-          {
-            label: link.label,
-            iconUri: link.icon ? Image.resolveAssetSource(link.icon)?.uri : undefined,
-            iconTintColor: link.chip?.tintsIcon ? chipForegrounds.get(url) : link.iconTintColor,
-          },
-        ]),
-      ),
+      links === null || chipForegrounds === null
+        ? EMPTY_LINK_PILL_CONTENT
+        : Object.fromEntries(
+            [...links].map(([url, link]) => [
+              url,
+              {
+                label: link.label,
+                iconUri: link.icon ? Image.resolveAssetSource(link.icon)?.uri : undefined,
+                iconTintColor: link.chip?.tintsIcon ? chipForegrounds.get(url) : link.iconTintColor,
+              },
+            ]),
+          ),
     [chipForegrounds, links],
   );
   return { linkVariants, linkPillContent };

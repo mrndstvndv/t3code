@@ -29,6 +29,7 @@ import {
   threadFeedCompactionLabels,
   createThreadFeedCache,
   deriveThreadFeedPresentation,
+  getSharedThreadFeedCache,
   messageFoldRunId,
   type ThreadFeedCache,
   type ThreadFeedEntry,
@@ -2344,4 +2345,46 @@ it("caps live thought previews while preserving reasoning detail", () => {
   expect(activity.detail).toBe(text);
   expect(JSON.parse(activity.getFullDetail()!).item).toMatchObject({ text });
   expect(activity.getCopyText()).toContain(text);
+});
+
+it("reuses exact build and presentation array references when inputs are unchanged", () => {
+  const cache = createThreadFeedCache();
+  const rows = [
+    projected(userMessage(), 0),
+    projected(command(), 1),
+    projected(assistantMessage(), 2),
+  ];
+  const firstFeed = buildThreadFeed(rows, { cache });
+  const secondFeed = buildThreadFeed(rows, { cache });
+  expect(secondFeed).toBe(firstFeed);
+
+  const firstPresented = deriveThreadFeedPresentation(
+    firstFeed,
+    null,
+    new Set([runId]),
+    new Set(["group-1"]),
+    null,
+    false,
+    cache,
+  );
+  const secondPresented = deriveThreadFeedPresentation(
+    secondFeed,
+    null,
+    new Set([runId]),
+    new Set(["group-1"]),
+    null,
+    false,
+    cache,
+  );
+  expect(secondPresented).toBe(firstPresented);
+});
+
+it("keeps per-thread shared feed caches isolated in a bounded LRU", () => {
+  const first = getSharedThreadFeedCache("env-lru:thread-0");
+  expect(getSharedThreadFeedCache("env-lru:thread-0")).toBe(first);
+  expect(getSharedThreadFeedCache("env-lru:thread-1")).not.toBe(first);
+  for (let index = 2; index <= 16; index += 1) {
+    getSharedThreadFeedCache(`env-lru:thread-${index}`);
+  }
+  expect(getSharedThreadFeedCache("env-lru:thread-0")).not.toBe(first);
 });

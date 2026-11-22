@@ -186,6 +186,8 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
 import { splitMarkdownDetails } from "../../lib/markdownDetails";
+import { beginCacheWritePause } from "../../lib/cacheWriteGate";
+import { releaseOpeningCacheWritePause } from "../../state/threads";
 import { markdownReferenceDefinitions, withReferenceDefinitions } from "../../lib/markdownDocument";
 import { hasWideMarkdownBlock } from "../../lib/wideMarkdownBlocks";
 import {
@@ -1247,6 +1249,7 @@ interface MarkdownLinkHandlers {
   ) => void;
   readonly resolveImageSource?: MarkdownImageSourceResolver;
   readonly fileEmbedLabel?: (href: string, standalone: boolean) => string | null;
+  readonly fileEmbedCacheKey?: string;
   readonly linkCustomization?: (href: string) => MarkdownLinkCustomization | undefined;
 }
 
@@ -1318,7 +1321,8 @@ function ArtifactTemplateCard(props: {
 const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
   readonly markdown: string;
   readonly environmentId: EnvironmentId;
-  readonly citationSource?: Pick<AssistantCitation, "threadId" | "messageId">;
+  readonly citationThreadId?: ThreadId;
+  readonly citationMessageId?: MessageId;
   readonly onCiteAssistantText?: (citation: AssistantCitation) => void;
   readonly markdownStyles: MarkdownStyleSet;
   readonly linkHandlers: MarkdownLinkHandlers;
@@ -1340,12 +1344,13 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
   if (quoteSelection !== null && quoteSelection.markdown !== liveMarkdown) setQuoteSelection(null);
   const quoteChoices = quoteSelection?.selectors ?? [];
   const cite = ({ selector }: (typeof quoteChoices)[number]) => {
-    if (!props.citationSource || !props.onCiteAssistantText) return;
+    if (!props.citationThreadId || !props.citationMessageId || !props.onCiteAssistantText) return;
     setQuoteSelection(null);
     props.onCiteAssistantText({
       version: 1,
       environmentId: props.environmentId,
-      ...props.citationSource,
+      threadId: props.citationThreadId,
+      messageId: props.citationMessageId,
       ...selector,
     });
   };
@@ -1368,7 +1373,7 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
       <AssistantMarkdownBlocks
         markdown={liveMarkdown}
         onCiteText={
-          props.onCiteAssistantText && props.citationSource
+          props.onCiteAssistantText && props.citationThreadId && props.citationMessageId
             ? (text, path) => {
                 if (!text.trim()) return;
                 if (text.length > ASSISTANT_CITATION_MAX_TEXT_LENGTH) {
@@ -2682,7 +2687,8 @@ function renderFeedEntry(
             <AssistantMarkdownContent
               markdown={renderedText}
               environmentId={props.environmentId}
-              citationSource={{ threadId: props.threadId, messageId: message.id }}
+              citationThreadId={props.threadId}
+              citationMessageId={message.id}
               onCiteAssistantText={props.onCiteAssistantText}
               markdownStyles={styles}
               linkHandlers={props.markdownLinkHandlers}
@@ -3153,31 +3159,792 @@ const THREAD_FEED_MAINTAIN_SCROLL_AT_END = {
   on: { dataChange: true, itemLayout: true, layout: true },
 } as const;
 
-// A thread switch remounts the feed. Starting from the last split pane's size lays rows out once,
-// instead of at width 0 and again when the new feed's own layout reports the same width.
+// A thread switch remounts the feed. Starting from the last pane's size lays rows out once,
+// instead of at width 0 / height 0 and again when the new feed's own layout reports the same size.
 let lastSplitViewport: { windowWidth: number; width: number; height: number } | null = null;
+let lastCompactViewport: {
+  windowWidth: number;
+  windowHeight: number;
+  width: number;
+  height: number;
+} | null = null;
+
+function recordViewportLayout(
+  splitLayout: boolean,
+  windowWidth: number,
+  windowHeight: number,
+  width: number,
+  height: number,
+) {
+  if (width <= 0 || height <= 0) return;
+  if (splitLayout) {
+    lastSplitViewport = { windowWidth, width, height };
+  } else {
+    lastCompactViewport = { windowWidth, windowHeight, width, height };
+  }
+}
+
+const feedRowKeyExtractor = (entry: GroupedThreadFeedRow) => entry.id;
+
+function useThreadFeedMarkdownLinkHandlers(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly workspaceRoot: string | null | undefined;
+  readonly skills: ReadonlyArray<SelectableMarkdownSkill> | undefined;
+  readonly contentPresentationKind: ThreadContentPresentation["kind"];
+  readonly assistantTextStyle: Pick<
+    NativeMarkdownTextStyle,
+    "linkColor" | "fontSize" | "lineHeight"
+  >;
+}) {
+  const {
+    environmentId,
+    threadId,
+    workspaceRoot,
+    skills,
+    contentPresentationKind,
+    assistantTextStyle,
+  } = input;
+  const gt = useGT();
+  const navigation = useNavigation();
+  const openPullRequest = useOpenPullRequest();
+  const openThreadLink = useOpenThreadLink(environmentId);
+  const openLocalPreview = useOpenLocalPreview();
+  const previewTunnelOff = useEnvironmentPreviewTunnelOff(environmentId);
+  const markdownLinkRequest = useRef<AbortController | null>(null);
+  const onInlinePlaybackStart = useCallback(() => {
+    markdownLinkRequest.current?.abort();
+  }, []);
+  useFocusEffect(useCallback(() => () => markdownLinkRequest.current?.abort(), []));
+
+  // A preview belongs to the thread and presentation it was opened from: a change closes it and
+  // aborts a pending lookup.
+  const markdownLinkScope = JSON.stringify([environmentId, threadId, contentPresentationKind]);
+  // oxlint-disable-next-line react/exhaustive-effect-dependencies, t3code/no-unreasoned-state-sync -- A scope change (thread or presentation) aborts the pending link lookup opened from the old scope.
+  useLayoutEffect(() => () => markdownLinkRequest.current?.abort(), [markdownLinkScope]);
+  const [preview, setPreview] = useState<{
+    readonly scope: string;
+    readonly file: FilePreviewSource | null;
+    readonly video: VideoPreviewSource | null;
+  } | null>(null);
+  if (preview !== null && preview.scope !== markdownLinkScope) setPreview(null);
+  const expandedFile = preview?.scope === markdownLinkScope ? preview.file : null;
+  const expandedVideo = preview?.scope === markdownLinkScope ? preview.video : null;
+  const openPreview = useCallback(
+    (scope: string, media: { file: FilePreviewSource } | { video: VideoPreviewSource }) =>
+      setPreview((current) => {
+        const live = current?.scope === scope ? current : null;
+        return {
+          scope,
+          file: "file" in media ? media.file : (live?.file ?? null),
+          video: "video" in media ? media.video : (live?.video ?? null),
+        };
+      }),
+    [],
+  );
+  const closeFilePreview = useCallback(
+    () => setPreview((current) => (current === null ? null : { ...current, file: null })),
+    [],
+  );
+  const closeVideoPreview = useCallback(
+    () => setPreview((current) => (current === null ? null : { ...current, video: null })),
+    [],
+  );
+  const fileShareSourceIdentifier = useId();
+  const shareFileChip = useFileChipShare(environmentId, threadId, fileShareSourceIdentifier);
+  const resolveImageSource = useMarkdownImageSource({
+    environmentId,
+    threadId,
+    workspaceRoot: workspaceRoot ?? null,
+  });
+
+  const openSkillInstructions = useCallback(
+    (path: string) => {
+      void Haptics.selectionAsync();
+      navigation.navigate("ThreadFile", {
+        environmentId: String(environmentId),
+        threadId: String(threadId),
+        path: fileRoutePathSegments(path),
+      });
+    },
+    [environmentId, navigation, threadId],
+  );
+  const resolveLinkedThread = useCallback(
+    (href: string) => {
+      const link = parseThreadLinkHref(href);
+      if (!link) return null;
+      const resolved = resolveThreadLink((atom) => appAtomRegistry.get(atom), link, environmentId);
+      if (resolved !== null || link.environmentId !== null) return resolved;
+      // A v1 link names no environment, so it falls back to this message's.
+      return scopeThreadRef(environmentId, link.threadId);
+    },
+    [environmentId],
+  );
+  // The file a chat link names: in this workspace, else in the one other project that has it.
+  const findFileLinkTarget = useCallback(
+    async (
+      linkPath: string,
+      path: string,
+      signal: AbortSignal,
+      reply: MarkdownLinkReply | undefined,
+    ): Promise<string> => {
+      const relativePath = resolveWorkspaceRelativeFilePath(workspaceRoot, path);
+      if (
+        !workspaceRoot ||
+        !relativePath ||
+        /[\\/]$/.test(linkPath) ||
+        workspaceLinkLookupQuery(linkPath, workspaceRoot) === null ||
+        !readEnvironmentScope(environmentId, AuthFilesystemReadScope)
+      ) {
+        return relativePath ?? path;
+      }
+      const rootDir = workspaceRoot;
+      const originalPath = resolveWorkspaceFilePath(rootDir, relativePath);
+      const queryOptions = { signal, reportFailure: false, reportDefect: false };
+      const searchRoot = (root: string) =>
+        executeAtomQuery(
+          appAtomRegistry,
+          projectEnvironment.searchEntries({
+            environmentId,
+            input: {
+              cwd: root,
+              query: workspaceLinkLookupQuery(relativePath, root) ?? relativePath,
+              kind: "file",
+              limit: WORKSPACE_BASENAME_LOOKUP_LIMIT,
+            },
+          }),
+          queryOptions,
+        ).then((result) => ({
+          root,
+          entries: result._tag === "Success" ? result.value.entries : [],
+        }));
+      const metadataOf = (target: string) =>
+        executeAtomQuery(
+          appAtomRegistry,
+          projectEnvironment.fileMetadata({
+            environmentId,
+            input: { path: target },
+          }),
+          queryOptions,
+        );
+      const lookup = async () => {
+        const own = await searchRoot(rootDir);
+        let match = pickWorkspaceLinkMatch(relativePath, rootDir, own.entries);
+        const otherProject = match === null;
+        if (otherProject) {
+          const threadProjectId = appAtomRegistry.get(
+            environmentThreadShells.threadShellAtom(scopeThreadRef(environmentId, threadId)),
+          )?.projectId;
+          const otherRoots = appAtomRegistry
+            .get(environmentProjects.projectsAtom)
+            .flatMap((project) =>
+              project.environmentId === environmentId &&
+              project.id !== threadProjectId &&
+              project.workspaceRoot !== rootDir
+                ? [project.workspaceRoot]
+                : [],
+            );
+          match =
+            otherRoots.length === 0
+              ? null
+              : pickProjectLinkMatch(relativePath, await Promise.all(otherRoots.map(searchRoot)));
+        }
+        if (match === null && reply !== undefined && !signal.aborted) {
+          // No project has the file, so it opens where the agent last worked, as written.
+          const agentRoots = agentWorkingDirectories(
+            appAtomRegistry.get(
+              environmentThreadDetails.quietThreadAtom(scopeThreadRef(environmentId, threadId)),
+            )?.projection.visibleTurnItems ?? [],
+            reply,
+          ).filter((root) => root !== rootDir);
+          const agentPaths = agentRoots.map((root) => resolveWorkspaceFilePath(root, relativePath));
+          if (agentPaths.length === 0) return relativePath;
+          const [original, ...found] = await Promise.all(
+            [originalPath, ...agentPaths].map(metadataOf),
+          );
+          if (original?._tag !== "Success" || original.value !== null) return relativePath;
+          const index = found.findIndex(
+            (result) => result._tag === "Success" && result.value?.kind === "file",
+          );
+          const literal = agentPaths[index];
+          if (literal !== undefined || !needsWorkspaceBasenameLookup(relativePath)) {
+            return literal ?? relativePath;
+          }
+          return (
+            (await findAgentDirectoryMatch(relativePath, agentRoots, searchRoot)) ?? relativePath
+          );
+        }
+        if (!match || match === relativePath || signal.aborted) return relativePath;
+        const metadata = await metadataOf(originalPath);
+        // Another project's file never replaces a thread-local file the search missed.
+        return metadata._tag === "Success" &&
+          (needsWorkspaceBasenameLookup(relativePath) && !otherProject
+            ? metadata.value?.kind !== "directory"
+            : metadata.value === null)
+          ? match
+          : relativePath;
+      };
+      return lookup().catch(() => relativePath);
+    },
+    [environmentId, threadId, workspaceRoot],
+  );
+
+  const onMarkdownLinkPress = useCallback(
+    (
+      href: string,
+      imageEmbed = false,
+      reply?: MarkdownLinkReply,
+      withGallery?: (source: FilePreviewSource) => FilePreviewSource,
+    ) => {
+      markdownLinkRequest.current?.abort();
+      const request = new AbortController();
+      markdownLinkRequest.current = request;
+      const skill = enrichedSkillReference(href, skills);
+      if (skill) {
+        const instructionsPath = enrichedSkillInstructionsPath(skill);
+        if (instructionsPath) openSkillInstructions(instructionsPath);
+        return;
+      }
+      // Safari would open the phone's own localhost, so these open on the device by default.
+      const deviceUrl = previewTunnelOff ? null : loopbackUrlForDevice(href);
+      if (deviceUrl) {
+        openLocalPreview(
+          { environmentId: String(environmentId), threadId: String(threadId) },
+          deviceUrl,
+        );
+        return;
+      }
+      if (parseThreadLinkHref(href)) {
+        const target = resolveLinkedThread(href);
+        if (target) openThreadLink(target);
+        return;
+      }
+      const media = resolveMarkdownMediaPreview(href, {
+        environmentId,
+        threadId,
+        workspaceRoot,
+        imageEmbed,
+      });
+      if (media && media.kind !== "file") {
+        void Haptics.selectionAsync();
+        const scope = markdownLinkScope;
+        const openMediaPreview = () => {
+          if (request.signal.aborted) return;
+          openPreview(
+            scope,
+            media.kind === "video"
+              ? { video: media.source }
+              : { file: withGallery ? withGallery(media.source) : media.source },
+          );
+        };
+        const resource = "resource" in media.source ? media.source.resource : null;
+        const mediaPath = resource && "path" in resource ? resource.path : null;
+        if (
+          typeof mediaPath === "string" &&
+          readEnvironmentScope(environmentId, AuthFilesystemReadScope)
+        ) {
+          void executeAtomQuery(
+            appAtomRegistry,
+            projectEnvironment.fileMetadata({
+              environmentId,
+              input: { path: mediaPath },
+            }),
+            { signal: request.signal, reportFailure: false, reportDefect: false },
+          ).then((result) => {
+            if (request.signal.aborted) return;
+            if (result._tag === "Success" && result.value?.kind === "directory") {
+              navigation.navigate("ThreadFile", {
+                environmentId: String(environmentId),
+                threadId: String(threadId),
+                path: fileRoutePathSegments(mediaPath),
+              });
+            } else openMediaPreview();
+          }, openMediaPreview);
+        } else openMediaPreview();
+        return;
+      }
+
+      const presentation = resolveMarkdownLinkPresentation(href);
+      if (presentation.kind === "file") {
+        const path = resolveFileLinkPath(workspaceRoot, presentation.path);
+        if (path === null) return;
+        void findFileLinkTarget(presentation.path, path, request.signal, reply).then((target) => {
+          if (request.signal.aborted) return;
+          void Haptics.selectionAsync();
+          navigation.navigate("ThreadFile", {
+            environmentId: String(environmentId),
+            threadId: String(threadId),
+            path: fileRoutePathSegments(target),
+            ...(presentation.line ? { line: String(presentation.line) } : {}),
+          });
+        });
+        return;
+      }
+
+      if (presentation.href) {
+        if (/^https?:\/\//i.test(presentation.href) && isPdfFile({ name: presentation.href })) {
+          openPreview(markdownLinkScope, {
+            file: { kind: "pdf", uri: presentation.href, name: "Document.pdf" },
+          });
+          return;
+        }
+        void openPullRequest(presentation.href);
+      }
+    },
+    [
+      environmentId,
+      findFileLinkTarget,
+      markdownLinkScope,
+      navigation,
+      openLocalPreview,
+      openPreview,
+      openPullRequest,
+      openSkillInstructions,
+      openThreadLink,
+      previewTunnelOff,
+      resolveLinkedThread,
+      skills,
+      threadId,
+      workspaceRoot,
+    ],
+  );
+
+  const fileEmbedLabel = useCallback(
+    (href: string, standalone: boolean) =>
+      markdownFileEmbedLabel(href, { environmentId, threadId, workspaceRoot }, standalone),
+    [environmentId, threadId, workspaceRoot],
+  );
+  const fileEmbedCacheKey = `${environmentId}\u0000${threadId}\u0000${workspaceRoot ?? ""}`;
+
+  const markdownLinkHandlers: MarkdownLinkHandlers = useMemo(
+    () => ({
+      fileEmbedLabel,
+      fileEmbedCacheKey,
+      onLinkPress: (href, reply) => onMarkdownLinkPress(href, false, reply),
+      linkCustomization: enrichedThreadLinkCustomization,
+      onImagePress: (href, withGallery) => onMarkdownLinkPress(href, true, undefined, withGallery),
+      resolveImageSource,
+      fileContextMenu: (href) => {
+        const skill = enrichedSkillReference(href, skills);
+        if (skill) {
+          return {
+            title: formatProviderSkillDisplayName(skill),
+            actions: [
+              {
+                id: "open-skill",
+                title: gt("View instructions"),
+                disabled: !enrichedSkillInstructionsPath(skill),
+              },
+              { id: "copy-skill", title: gt("Copy skill") },
+            ],
+          };
+        }
+        const thread = resolveLinkedThread(href);
+        if (thread) {
+          return {
+            title:
+              appAtomRegistry.get(environmentThreadShells.threadShellAtom(thread))?.title ??
+              gt("Thread"),
+            actions: [
+              { id: "open-thread", title: gt("Open thread") },
+              { id: "copy-thread-link", title: gt("Copy link") },
+            ],
+          };
+        }
+        // The environment's localhost, which this device can only reach through the tunnel.
+        if (!previewTunnelOff && loopbackUrlForDevice(href)) {
+          return {
+            title: href,
+            actions: [
+              { id: "open-on-device", title: gt("Open on this device") },
+              { id: "copy-link", title: gt("Copy link") },
+            ],
+          };
+        }
+        const target = resolveFileChipTarget(href, workspaceRoot);
+        return target ? fileChipMenu(target) : undefined;
+      },
+      onFileContextMenuAction: (href, actionId, reply) => {
+        const skill = enrichedSkillReference(href, skills);
+        if (skill) {
+          const instructionsPath = enrichedSkillInstructionsPath(skill);
+          if (actionId === "open-skill" && instructionsPath)
+            openSkillInstructions(instructionsPath);
+          else if (actionId === "copy-skill") copyTextWithHaptic(`$${skill.name}`);
+          return;
+        }
+        const thread = resolveLinkedThread(href);
+        if (thread) {
+          if (actionId === "open-thread") onMarkdownLinkPress(href);
+          else if (actionId === "copy-thread-link") copyTextWithHaptic(hostedThreadLink(thread));
+          return;
+        }
+        const deviceUrl = previewTunnelOff ? null : loopbackUrlForDevice(href);
+        if (deviceUrl) {
+          if (actionId === "open-on-device") {
+            markdownLinkRequest.current?.abort();
+            openLocalPreview(
+              { environmentId: String(environmentId), threadId: String(threadId) },
+              deviceUrl,
+            );
+          } else if (actionId === "copy-link") copyTextWithHaptic(href);
+          return;
+        }
+        const target = resolveFileChipTarget(href, workspaceRoot);
+        if (!target) return;
+        switch (actionId) {
+          case "copy-full-path":
+          case "copy-relative-path": {
+            const presentation = resolveMarkdownLinkPresentation(href);
+            const path =
+              presentation.kind === "file"
+                ? resolveFileLinkPath(workspaceRoot, presentation.path)
+                : null;
+            if (presentation.kind !== "file" || path === null) return;
+            markdownLinkRequest.current?.abort();
+            const request = new AbortController();
+            markdownLinkRequest.current = request;
+            void findFileLinkTarget(presentation.path, path, request.signal, reply).then(
+              (found) => {
+                if (request.signal.aborted) return;
+                const fullPath =
+                  workspaceRoot && !isAbsolutePath(found)
+                    ? resolveWorkspaceFilePath(workspaceRoot, found)
+                    : found;
+                const clipboardPath = fileChipClipboardPath(
+                  {
+                    ...target,
+                    ...(target.fullPath ? { fullPath } : {}),
+                    ...(target.relativePath
+                      ? {
+                          relativePath:
+                            resolveWorkspaceRelativeFilePath(workspaceRoot, fullPath) ??
+                            target.relativePath,
+                        }
+                      : {}),
+                  },
+                  actionId,
+                );
+                if (clipboardPath !== undefined) copyTextWithHaptic(clipboardPath);
+              },
+            );
+            return;
+          }
+          case "open-file":
+            onMarkdownLinkPress(href, false, reply);
+            return;
+          case "save":
+            shareFileChip(target);
+            return;
+        }
+      },
+    }),
+    [
+      environmentId,
+      fileEmbedCacheKey,
+      fileEmbedLabel,
+      findFileLinkTarget,
+      gt,
+      onMarkdownLinkPress,
+      openLocalPreview,
+      openSkillInstructions,
+      previewTunnelOff,
+      resolveImageSource,
+      resolveLinkedThread,
+      shareFileChip,
+      skills,
+      threadId,
+      workspaceRoot,
+    ],
+  );
+
+  const onPressPreview = useCallback(
+    (source: FilePreviewSource) => {
+      markdownLinkRequest.current?.abort();
+      openPreview(markdownLinkScope, { file: source });
+    },
+    [markdownLinkScope, openPreview],
+  );
+
+  const renderMarkdownImage: MarkdownImageRenderer = useCallback(
+    (image) => {
+      const media = resolveMarkdownMediaPreview(image.href, {
+        environmentId,
+        threadId,
+        workspaceRoot,
+        imageEmbed: true,
+      });
+      if (media?.kind === "video") {
+        return (
+          <ThreadMarkdownVideo
+            key={image.href}
+            source={{ ...media.source, name: image.alt ?? media.source.name }}
+            onPlaybackStart={onInlinePlaybackStart}
+          />
+        );
+      }
+      if (media?.kind === "audio") {
+        return (
+          <ThreadInlineFilePreview
+            key={image.href}
+            source={media.source}
+            onOpen={() => onMarkdownLinkPress(image.href, true)}
+            onPlaybackStart={onInlinePlaybackStart}
+          />
+        );
+      }
+      const fileLink = resolveMarkdownLinkPresentation(image.href);
+      if (
+        (media && (media.kind === "pdf" || media.kind === "document" || media.kind === "file")) ||
+        (fileLink.kind === "file" && fileLink.line !== undefined)
+      ) {
+        const name =
+          media?.source.name ?? (fileLink.kind === "file" ? fileLink.label : gt("Open file"));
+        return (
+          <Text
+            accessibilityRole="link"
+            accessibilityLabel={gt("Open {name}", { name })}
+            onPress={() => onMarkdownLinkPress(image.href, true)}
+            style={{
+              color: assistantTextStyle.linkColor,
+              fontSize: assistantTextStyle.fontSize,
+              lineHeight: assistantTextStyle.lineHeight,
+            }}
+          >
+            {name}
+          </Text>
+        );
+      }
+      const imageSource = classifyMarkdownImageSource(image.href, workspaceRoot ?? null);
+      if (imageSource._tag === "Direct") {
+        return (
+          <ThreadMarkdownImageView
+            uri={normalizeNativeMarkdownUrl(imageSource.uri)}
+            sourceKey={imageSource.uri}
+            format={
+              /\.svg(?:[?#]|$)/i.test(imageSource.uri) ||
+              imageSource.uri.startsWith("data:image/svg+xml")
+                ? "svg"
+                : undefined
+            }
+            unavailable={false}
+            alt={image.alt}
+            actionsSource={media?.source.actionsSource}
+            onPressPreview={onPressPreview}
+          />
+        );
+      }
+      if (
+        media?.kind !== "image" ||
+        !("resource" in media.source) ||
+        media.source.resource._tag !== "media-file"
+      ) {
+        return <ThreadMarkdownImageUnavailable alt={image.alt} />;
+      }
+      return (
+        <ThreadMarkdownImage
+          environmentId={media.source.environmentId}
+          resource={media.source.resource}
+          alt={image.alt}
+          srcFragment={media.source.srcFragment}
+          actionsSource={media.source.actionsSource}
+          onPressPreview={onPressPreview}
+        />
+      );
+    },
+    [
+      assistantTextStyle.fontSize,
+      assistantTextStyle.lineHeight,
+      assistantTextStyle.linkColor,
+      environmentId,
+      gt,
+      onInlinePlaybackStart,
+      onMarkdownLinkPress,
+      onPressPreview,
+      threadId,
+      workspaceRoot,
+    ],
+  );
+
+  const renderViewedImage: MarkdownImageRenderer = useCallback(
+    (image) => {
+      const viewedImage = resolveViewedImageAsset(image.href, {
+        threadId,
+        workspaceRoot,
+      });
+      const media = viewedImage
+        ? resolveMarkdownMediaPreview(image.href, {
+            environmentId,
+            threadId,
+            workspaceRoot,
+            imageEmbed: true,
+          })
+        : null;
+      const actionsSource = media?.source.actionsSource;
+      return viewedImage ? (
+        <ThreadMarkdownImage
+          environmentId={environmentId}
+          resource={viewedImage.resource}
+          alt={viewedImage.alt}
+          srcFragment={viewedImage.srcFragment}
+          actionsSource={
+            actionsSource && "resource" in actionsSource
+              ? { ...actionsSource, resource: viewedImage.resource }
+              : undefined
+          }
+          onPressPreview={onPressPreview}
+        />
+      ) : null;
+    },
+    [environmentId, onPressPreview, threadId, workspaceRoot],
+  );
+
+  return {
+    expandedFile,
+    expandedVideo,
+    closeFilePreview,
+    closeVideoPreview,
+    fileShareSourceIdentifier,
+    markdownLinkHandlers,
+    renderMarkdownImage,
+    renderViewedImage,
+    onPressPreview,
+    onInlinePlaybackStart,
+  };
+}
+
+function ThreadFeedUnavailablePlaceholder(props: {
+  readonly title: string;
+  readonly detail: string;
+  readonly usesAutomaticContentInsets: boolean | undefined;
+  readonly contentBottomInset: number | undefined;
+  readonly splitLayout: boolean;
+  readonly contentLeftInset: number;
+  readonly contentRightInset: number;
+}) {
+  const columnTopInset = useContentTopInset();
+  const usesNativeAutomaticInsets =
+    props.usesAutomaticContentInsets === true && Platform.OS === "ios";
+  const topContentInset = usesNativeAutomaticInsets ? 0 : columnTopInset;
+  const bottomContentInset = props.contentBottomInset ?? 18;
+  const horizontalPadding = props.splitLayout ? 20 : 16;
+  return (
+    <View
+      style={{ flex: 1, marginLeft: props.contentLeftInset, marginRight: props.contentRightInset }}
+    >
+      <ThreadFeedPlaceholder
+        title={props.title}
+        detail={props.detail}
+        topInset={topContentInset}
+        bottomInset={bottomContentInset}
+        horizontalPadding={horizontalPadding}
+      />
+    </View>
+  );
+}
 
 export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
+  const feedThreadKey = scopedThreadKey(props.environmentId, props.threadId);
+  const splitLayout = (props.layoutVariant ?? "compact") !== "compact";
+  const contentLeftInset = props.contentSideInsets?.left ?? 0;
+  const contentRightInset = props.contentSideInsets?.right ?? 0;
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+
+  const [androidMountReadyThreadKey, setAndroidMountReadyThreadKey] = useState<string | null>(
+    Platform.OS === "android" ? null : feedThreadKey,
+  );
+  const deferInitialFeedMount =
+    Platform.OS === "android" && androidMountReadyThreadKey !== feedThreadKey;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- lets Android start the opening fragment transition before mounting LegendList and native markdown rows
+  useEffect(() => {
+    if (!deferInitialFeedMount) return;
+    const frame = requestAnimationFrame(() => {
+      setAndroidMountReadyThreadKey(feedThreadKey);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [deferInitialFeedMount, feedThreadKey]);
+
+  const cachePauseReleaseRef = useRef<(() => void) | null>(null);
+  const cachePauseKeyRef = useRef<string | null>(null);
+  const releaseThreadOpenCachePause = useCallback((key?: string) => {
+    if (key !== undefined && cachePauseKeyRef.current !== key) return;
+    releaseOpeningCacheWritePause();
+    cachePauseReleaseRef.current?.();
+    cachePauseReleaseRef.current = null;
+  }, []);
+  const shouldHoldCachePause =
+    props.contentPresentation.kind !== "unavailable" &&
+    !(props.contentPresentation.kind === "ready" && props.feed.length === 0);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pauses background cache encoding/writes until the opened thread feed settles
+  useEffect(() => {
+    if (!shouldHoldCachePause) {
+      releaseThreadOpenCachePause();
+      return;
+    }
+    cachePauseKeyRef.current = feedThreadKey;
+    cachePauseReleaseRef.current?.();
+    cachePauseReleaseRef.current = beginCacheWritePause();
+    releaseOpeningCacheWritePause();
+    return () => {
+      cachePauseReleaseRef.current?.();
+      cachePauseReleaseRef.current = null;
+    };
+  }, [feedThreadKey, releaseThreadOpenCachePause, shouldHoldCachePause]);
+
+  if (props.contentPresentation.kind === "unavailable" && props.queuedMessages.length === 0) {
+    return (
+      <ThreadFeedUnavailablePlaceholder
+        title={props.contentPresentation.title}
+        detail={props.contentPresentation.detail}
+        usesAutomaticContentInsets={props.usesAutomaticContentInsets}
+        contentBottomInset={props.contentBottomInset}
+        splitLayout={splitLayout}
+        contentLeftInset={contentLeftInset}
+        contentRightInset={contentRightInset}
+      />
+    );
+  }
+
+  if (
+    (props.contentPresentation.kind === "loading" && props.queuedMessages.length === 0) ||
+    deferInitialFeedMount
+  ) {
+    return (
+      <View
+        style={{ flex: 1, marginLeft: contentLeftInset, marginRight: contentRightInset }}
+        onLayout={(event) => {
+          if (contentLeftInset !== 0 || contentRightInset !== 0) return;
+          recordViewportLayout(
+            splitLayout,
+            windowWidth,
+            windowHeight,
+            Math.round(event.nativeEvent.layout.width),
+            Math.round(event.nativeEvent.layout.height),
+          );
+        }}
+      />
+    );
+  }
+
+  return <ThreadFeedContent {...props} onFeedSettled={releaseThreadOpenCachePause} />;
+});
+
+const ThreadFeedContent = memo(function ThreadFeedContent(
+  props: ThreadFeedProps & { readonly onFeedSettled: (threadKey: string) => void },
+) {
   const gt = useGT();
   const m = useMessages();
   const formatMessageTime = useMessageTimeFormatter();
-  const { listRef, onIsAtEndChange, onHeaderMaterialVisibilityChange } = props;
+  const { listRef, onIsAtEndChange, onHeaderMaterialVisibilityChange, onFeedSettled } = props;
   const workflowOpening = useWorkflowOpening(props.detailRef);
   const guestShare = useThreadGuestShare(props.detailRef);
   const deviceType = useDeviceType();
   const duoColumns = useNativeWorkspaceColumnsSupported() && isDuoDevice(deviceType);
-  const openPullRequest = useOpenPullRequest();
-  const navigation = useNavigation();
-  const openThreadLink = useOpenThreadLink(props.environmentId);
-  const openLocalPreview = useOpenLocalPreview();
-  const previewTunnelOff = useEnvironmentPreviewTunnelOff(props.environmentId);
-  // Without the tunnel, loopback links fall through to the system browser like any other link.
-  const deviceLoopbackUrl = (href: string) =>
-    previewTunnelOff ? null : loopbackUrlForDevice(href);
   // Recycling a row disposes its native audio player, so a started clip's row stays rendered.
   const [retainedMediaRowId, setRetainedMediaRowId] = useState<string | null>(null);
   const focused = useIsFocused();
   if (!focused && retainedMediaRowId !== null) setRetainedMediaRowId(null);
+  const navigation = useNavigation();
   const onOpenTurnDiff = useCallback(
     (checkpoint: ThreadCheckpointSummary) => {
       setReviewSelectedSectionId(
@@ -3194,23 +3961,38 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const { themeAppearance } = useAppearancePreferences();
   const copyFeedbackTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const headerMaterialVisibleRef = useRef(false);
-  const { width: windowWidth, fontScale } = useWindowDimensions();
+  const { width: windowWidth, height: windowHeight, fontScale } = useWindowDimensions();
   const { appearance } = useAppearancePreferences();
-  const workRowSizing = deriveThreadWorkLogSizing({
-    baseFontSize: appearance.baseFontSize,
-    fontScale,
-  });
+  const workRowSizing = useMemo(
+    () =>
+      deriveThreadWorkLogSizing({
+        baseFontSize: appearance.baseFontSize,
+        fontScale,
+      }),
+    [appearance.baseFontSize, fontScale],
+  );
   const settledPaneWidth = useWorkspaceSettledContentWidth();
   const splitLayout = (props.layoutVariant ?? "compact") !== "compact";
   const [initialSplitViewport] = useState(() =>
     splitLayout && lastSplitViewport?.windowWidth === windowWidth ? lastSplitViewport : null,
   );
+  const [initialCompactViewport] = useState(() =>
+    !splitLayout &&
+    lastCompactViewport?.windowWidth === windowWidth &&
+    lastCompactViewport?.windowHeight === windowHeight
+      ? lastCompactViewport
+      : null,
+  );
   const [measuredViewportWidth, setViewportWidth] = useState(() =>
-    splitLayout ? (initialSplitViewport?.width ?? 0) : windowWidth,
+    splitLayout
+      ? (initialSplitViewport?.width ?? 0)
+      : (initialCompactViewport?.width ?? Math.round(windowWidth)),
   );
   const viewportWidth =
     settledPaneWidth !== null ? Math.round(settledPaneWidth) : measuredViewportWidth;
-  const [viewportHeight, setViewportHeight] = useState(() => initialSplitViewport?.height ?? 0);
+  const [viewportHeight, setViewportHeight] = useState(() =>
+    splitLayout ? (initialSplitViewport?.height ?? 0) : (initialCompactViewport?.height ?? 0),
+  );
   const [disclosureLayout, setDisclosureLayout] = useState<DisclosureLayout | null>(null);
   const disclosureMotionRef = useRef<DisclosureLayout | null>(null);
   const disclosureMotionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -3232,50 +4014,6 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   });
   const { copiedRowId, expandedWorkGroups, expandedWorkRows, expandedTurnIds, revealedMessageId } =
     interactionState;
-  const markdownLinkRequest = useRef<AbortController | null>(null);
-  const onInlinePlaybackStart = () => {
-    markdownLinkRequest.current?.abort();
-  };
-  useFocusEffect(useCallback(() => () => markdownLinkRequest.current?.abort(), []));
-  // A preview belongs to the thread and presentation it was opened from: a change closes it and
-  // aborts a pending lookup.
-  const markdownLinkScope = JSON.stringify([
-    props.environmentId,
-    props.threadId,
-    props.contentPresentation.kind,
-  ]);
-  // oxlint-disable-next-line react/exhaustive-effect-dependencies, t3code/no-unreasoned-state-sync -- A scope change (thread or presentation) aborts the pending link lookup opened from the old scope.
-  useLayoutEffect(() => () => markdownLinkRequest.current?.abort(), [markdownLinkScope]);
-  const [preview, setPreview] = useState<{
-    readonly scope: string;
-    readonly file: FilePreviewSource | null;
-    readonly video: VideoPreviewSource | null;
-  } | null>(null);
-  if (preview !== null && preview.scope !== markdownLinkScope) setPreview(null);
-  const expandedFile = preview?.scope === markdownLinkScope ? preview.file : null;
-  const expandedVideo = preview?.scope === markdownLinkScope ? preview.video : null;
-  const openPreview = (
-    scope: string,
-    media: { file: FilePreviewSource } | { video: VideoPreviewSource },
-  ) =>
-    setPreview((current) => {
-      const live = current?.scope === scope ? current : null;
-      return {
-        scope,
-        file: "file" in media ? media.file : (live?.file ?? null),
-        video: "video" in media ? media.video : (live?.video ?? null),
-      };
-    });
-  const closeFilePreview = () =>
-    setPreview((current) => (current === null ? null : { ...current, file: null }));
-  const closeVideoPreview = () =>
-    setPreview((current) => (current === null ? null : { ...current, video: null }));
-  const fileShareSourceIdentifier = useId();
-  const shareFileChip = useFileChipShare(
-    props.environmentId,
-    props.threadId,
-    fileShareSourceIdentifier,
-  );
   const horizontalPadding = splitLayout ? 20 : 16;
   const contentLeftInset = props.contentSideInsets?.left ?? 0;
   const contentRightInset = props.contentSideInsets?.right ?? 0;
@@ -3311,492 +4049,44 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   );
   const screenColor = theme["--color-screen"];
   const userBubbleColor = theme["--color-user-bubble"];
-  const openSkillInstructions = (path: string) => {
-    void Haptics.selectionAsync();
-    navigation.navigate("ThreadFile", {
-      environmentId: String(props.environmentId),
-      threadId: String(props.threadId),
-      path: fileRoutePathSegments(path),
-    });
-  };
-  const resolveLinkedThread = (href: string) => {
-    const link = parseThreadLinkHref(href);
-    if (!link) return null;
-    const resolved = resolveThreadLink(
-      (atom) => appAtomRegistry.get(atom),
-      link,
-      props.environmentId,
-    );
-    if (resolved !== null || link.environmentId !== null) return resolved;
-    // A v1 link names no environment, so it falls back to this message's.
-    return scopeThreadRef(props.environmentId, link.threadId);
-  };
-  // The file a chat link names: in this workspace, else in the one other project that has it.
-  const findFileLinkTarget = async (
-    linkPath: string,
-    path: string,
-    signal: AbortSignal,
-    reply: MarkdownLinkReply | undefined,
-  ): Promise<string> => {
-    const relativePath = resolveWorkspaceRelativeFilePath(props.workspaceRoot, path);
-    if (
-      !props.workspaceRoot ||
-      !relativePath ||
-      /[\\/]$/.test(linkPath) ||
-      workspaceLinkLookupQuery(linkPath, props.workspaceRoot) === null ||
-      !readEnvironmentScope(props.environmentId, AuthFilesystemReadScope)
-    ) {
-      return relativePath ?? path;
-    }
-    const workspaceRoot = props.workspaceRoot;
-    const originalPath = resolveWorkspaceFilePath(workspaceRoot, relativePath);
-    const queryOptions = { signal, reportFailure: false, reportDefect: false };
-    const searchRoot = (root: string) =>
-      executeAtomQuery(
-        appAtomRegistry,
-        projectEnvironment.searchEntries({
-          environmentId: props.environmentId,
-          input: {
-            cwd: root,
-            query: workspaceLinkLookupQuery(relativePath, root) ?? relativePath,
-            kind: "file",
-            limit: WORKSPACE_BASENAME_LOOKUP_LIMIT,
-          },
-        }),
-        queryOptions,
-      ).then((result) => ({
-        root,
-        entries: result._tag === "Success" ? result.value.entries : [],
-      }));
-    const metadataOf = (target: string) =>
-      executeAtomQuery(
-        appAtomRegistry,
-        projectEnvironment.fileMetadata({
-          environmentId: props.environmentId,
-          input: { path: target },
-        }),
-        queryOptions,
-      );
-    const lookup = async () => {
-      const own = await searchRoot(workspaceRoot);
-      let match = pickWorkspaceLinkMatch(relativePath, workspaceRoot, own.entries);
-      const otherProject = match === null;
-      if (otherProject) {
-        const threadProjectId = appAtomRegistry.get(
-          environmentThreadShells.threadShellAtom(
-            scopeThreadRef(props.environmentId, props.threadId),
-          ),
-        )?.projectId;
-        const otherRoots = appAtomRegistry
-          .get(environmentProjects.projectsAtom)
-          .flatMap((project) =>
-            project.environmentId === props.environmentId &&
-            project.id !== threadProjectId &&
-            project.workspaceRoot !== workspaceRoot
-              ? [project.workspaceRoot]
-              : [],
-          );
-        match =
-          otherRoots.length === 0
-            ? null
-            : pickProjectLinkMatch(relativePath, await Promise.all(otherRoots.map(searchRoot)));
-      }
-      if (match === null && reply !== undefined && !signal.aborted) {
-        // No project has the file, so it opens where the agent last worked, as written.
-        const agentRoots = agentWorkingDirectories(
-          appAtomRegistry.get(
-            environmentThreadDetails.quietThreadAtom(
-              scopeThreadRef(props.environmentId, props.threadId),
-            ),
-          )?.projection.visibleTurnItems ?? [],
-          reply,
-        ).filter((root) => root !== workspaceRoot);
-        const agentPaths = agentRoots.map((root) => resolveWorkspaceFilePath(root, relativePath));
-        if (agentPaths.length === 0) return relativePath;
-        const [original, ...found] = await Promise.all(
-          [originalPath, ...agentPaths].map(metadataOf),
-        );
-        if (original?._tag !== "Success" || original.value !== null) return relativePath;
-        const index = found.findIndex(
-          (result) => result._tag === "Success" && result.value?.kind === "file",
-        );
-        const literal = agentPaths[index];
-        if (literal !== undefined || !needsWorkspaceBasenameLookup(relativePath)) {
-          return literal ?? relativePath;
-        }
-        return (
-          (await findAgentDirectoryMatch(relativePath, agentRoots, searchRoot)) ?? relativePath
-        );
-      }
-      if (!match || match === relativePath || signal.aborted) return relativePath;
-      const metadata = await metadataOf(originalPath);
-      // Another project's file never replaces a thread-local file the search missed.
-      return metadata._tag === "Success" &&
-        (needsWorkspaceBasenameLookup(relativePath) && !otherProject
-          ? metadata.value?.kind !== "directory"
-          : metadata.value === null)
-        ? match
-        : relativePath;
-    };
-    return lookup().catch(() => relativePath);
-  };
-  const onMarkdownLinkPress = (
-    href: string,
-    imageEmbed = false,
-    reply?: MarkdownLinkReply,
-    withGallery?: (source: FilePreviewSource) => FilePreviewSource,
-  ) => {
-    markdownLinkRequest.current?.abort();
-    const request = new AbortController();
-    markdownLinkRequest.current = request;
-    const skill = enrichedSkillReference(href, props.skills);
-    if (skill) {
-      const instructionsPath = enrichedSkillInstructionsPath(skill);
-      if (instructionsPath) openSkillInstructions(instructionsPath);
-      return;
-    }
-    // Safari would open the phone's own localhost, so these open on the device by default.
-    const deviceUrl = deviceLoopbackUrl(href);
-    if (deviceUrl) {
-      openLocalPreview(
-        { environmentId: String(props.environmentId), threadId: String(props.threadId) },
-        deviceUrl,
-      );
-      return;
-    }
-    if (parseThreadLinkHref(href)) {
-      const target = resolveLinkedThread(href);
-      if (target) openThreadLink(target);
-      return;
-    }
-    const media = resolveMarkdownMediaPreview(href, {
-      environmentId: props.environmentId,
-      threadId: props.threadId,
-      workspaceRoot: props.workspaceRoot,
-      imageEmbed,
-    });
-    if (media && media.kind !== "file") {
-      void Haptics.selectionAsync();
-      const scope = markdownLinkScope;
-      const openMediaPreview = () => {
-        if (request.signal.aborted) return;
-        openPreview(
-          scope,
-          media.kind === "video"
-            ? { video: media.source }
-            : { file: withGallery ? withGallery(media.source) : media.source },
-        );
-      };
-      const resource = "resource" in media.source ? media.source.resource : null;
-      const mediaPath = resource && "path" in resource ? resource.path : null;
-      if (
-        typeof mediaPath === "string" &&
-        readEnvironmentScope(props.environmentId, AuthFilesystemReadScope)
-      ) {
-        void executeAtomQuery(
-          appAtomRegistry,
-          projectEnvironment.fileMetadata({
-            environmentId: props.environmentId,
-            input: { path: mediaPath },
-          }),
-          { signal: request.signal, reportFailure: false, reportDefect: false },
-        ).then((result) => {
-          if (request.signal.aborted) return;
-          if (result._tag === "Success" && result.value?.kind === "directory") {
-            navigation.navigate("ThreadFile", {
-              environmentId: String(props.environmentId),
-              threadId: String(props.threadId),
-              path: fileRoutePathSegments(mediaPath),
-            });
-          } else openMediaPreview();
-        }, openMediaPreview);
-      } else openMediaPreview();
-      return;
-    }
-
-    const presentation = resolveMarkdownLinkPresentation(href);
-    if (presentation.kind === "file") {
-      const path = resolveFileLinkPath(props.workspaceRoot, presentation.path);
-      if (path === null) return;
-      void findFileLinkTarget(presentation.path, path, request.signal, reply).then((target) => {
-        if (request.signal.aborted) return;
-        void Haptics.selectionAsync();
-        navigation.navigate("ThreadFile", {
-          environmentId: String(props.environmentId),
-          threadId: String(props.threadId),
-          path: fileRoutePathSegments(target),
-          ...(presentation.line ? { line: String(presentation.line) } : {}),
-        });
-      });
-      return;
-    }
-
-    if (presentation.href) {
-      if (/^https?:\/\//i.test(presentation.href) && isPdfFile({ name: presentation.href })) {
-        openPreview(markdownLinkScope, {
-          file: { kind: "pdf", uri: presentation.href, name: "Document.pdf" },
-        });
-        return;
-      }
-      void openPullRequest(presentation.href);
-    }
-  };
-  const resolveImageSource = useMarkdownImageSource({
+  const markdownStyles = useMarkdownStyles();
+  const {
+    expandedFile,
+    expandedVideo,
+    closeFilePreview,
+    closeVideoPreview,
+    fileShareSourceIdentifier,
+    markdownLinkHandlers,
+    renderMarkdownImage,
+    renderViewedImage,
+    onPressPreview,
+    onInlinePlaybackStart,
+  } = useThreadFeedMarkdownLinkHandlers({
     environmentId: props.environmentId,
     threadId: props.threadId,
-    workspaceRoot: props.workspaceRoot ?? null,
+    workspaceRoot: props.workspaceRoot,
+    skills: props.skills,
+    contentPresentationKind: props.contentPresentation.kind,
+    assistantTextStyle: markdownStyles.assistant.nativeTextStyle,
   });
-  const markdownLinkHandlers: MarkdownLinkHandlers = {
-    fileEmbedLabel: (href, standalone) =>
-      markdownFileEmbedLabel(
-        href,
-        {
-          environmentId: props.environmentId,
-          threadId: props.threadId,
-          workspaceRoot: props.workspaceRoot,
-        },
-        standalone,
-      ),
-    onLinkPress: (href, reply) => onMarkdownLinkPress(href, false, reply),
-    linkCustomization: enrichedThreadLinkCustomization,
-    onImagePress: (href, withGallery) => onMarkdownLinkPress(href, true, undefined, withGallery),
-    resolveImageSource,
-    fileContextMenu: (href) => {
-      const skill = enrichedSkillReference(href, props.skills);
-      if (skill) {
-        return {
-          title: formatProviderSkillDisplayName(skill),
-          actions: [
-            {
-              id: "open-skill",
-              title: gt("View instructions"),
-              disabled: !enrichedSkillInstructionsPath(skill),
-            },
-            { id: "copy-skill", title: gt("Copy skill") },
-          ],
-        };
-      }
-      const thread = resolveLinkedThread(href);
-      if (thread) {
-        return {
-          title:
-            appAtomRegistry.get(environmentThreadShells.threadShellAtom(thread))?.title ??
-            gt("Thread"),
-          actions: [
-            { id: "open-thread", title: gt("Open thread") },
-            { id: "copy-thread-link", title: gt("Copy link") },
-          ],
-        };
-      }
-      // The environment's localhost, which this device can only reach through the tunnel.
-      if (deviceLoopbackUrl(href)) {
-        return {
-          title: href,
-          actions: [
-            { id: "open-on-device", title: gt("Open on this device") },
-            { id: "copy-link", title: gt("Copy link") },
-          ],
-        };
-      }
-      const target = resolveFileChipTarget(href, props.workspaceRoot);
-      return target ? fileChipMenu(target) : undefined;
-    },
-    onFileContextMenuAction: (href, actionId, reply) => {
-      const skill = enrichedSkillReference(href, props.skills);
-      if (skill) {
-        const instructionsPath = enrichedSkillInstructionsPath(skill);
-        if (actionId === "open-skill" && instructionsPath) openSkillInstructions(instructionsPath);
-        else if (actionId === "copy-skill") copyTextWithHaptic(`$${skill.name}`);
-        return;
-      }
-      const thread = resolveLinkedThread(href);
-      if (thread) {
-        if (actionId === "open-thread") onMarkdownLinkPress(href);
-        else if (actionId === "copy-thread-link") copyTextWithHaptic(hostedThreadLink(thread));
-        return;
-      }
-      const deviceUrl = deviceLoopbackUrl(href);
-      if (deviceUrl) {
-        if (actionId === "open-on-device") {
-          markdownLinkRequest.current?.abort();
-          openLocalPreview(
-            { environmentId: String(props.environmentId), threadId: String(props.threadId) },
-            deviceUrl,
-          );
-        } else if (actionId === "copy-link") copyTextWithHaptic(href);
-        return;
-      }
-      const target = resolveFileChipTarget(href, props.workspaceRoot);
-      if (!target) return;
-      switch (actionId) {
-        case "copy-full-path":
-        case "copy-relative-path": {
-          const presentation = resolveMarkdownLinkPresentation(href);
-          const path =
-            presentation.kind === "file"
-              ? resolveFileLinkPath(props.workspaceRoot, presentation.path)
-              : null;
-          if (presentation.kind !== "file" || path === null) return;
-          markdownLinkRequest.current?.abort();
-          const request = new AbortController();
-          markdownLinkRequest.current = request;
-          void findFileLinkTarget(presentation.path, path, request.signal, reply).then((found) => {
-            if (request.signal.aborted) return;
-            const fullPath =
-              props.workspaceRoot && !isAbsolutePath(found)
-                ? resolveWorkspaceFilePath(props.workspaceRoot, found)
-                : found;
-            const clipboardPath = fileChipClipboardPath(
-              {
-                ...target,
-                ...(target.fullPath ? { fullPath } : {}),
-                ...(target.relativePath
-                  ? {
-                      relativePath:
-                        resolveWorkspaceRelativeFilePath(props.workspaceRoot, fullPath) ??
-                        target.relativePath,
-                    }
-                  : {}),
-              },
-              actionId,
-            );
-            if (clipboardPath !== undefined) copyTextWithHaptic(clipboardPath);
-          });
-          return;
-        }
-        case "open-file":
-          onMarkdownLinkPress(href, false, reply);
-          return;
-        case "save":
-          shareFileChip(target);
-          return;
-      }
-    },
-  };
-  const renderMarkdownImage: MarkdownImageRenderer = (image) => {
-    const media = resolveMarkdownMediaPreview(image.href, {
-      environmentId: props.environmentId,
-      threadId: props.threadId,
-      workspaceRoot: props.workspaceRoot,
-      imageEmbed: true,
-    });
-    if (media?.kind === "video") {
-      return (
-        <ThreadMarkdownVideo
-          key={image.href}
-          source={{ ...media.source, name: image.alt ?? media.source.name }}
-          onPlaybackStart={onInlinePlaybackStart}
-        />
-      );
-    }
-    if (media?.kind === "audio") {
-      return (
-        <ThreadInlineFilePreview
-          key={image.href}
-          source={media.source}
-          onOpen={() => onMarkdownLinkPress(image.href, true)}
-          onPlaybackStart={onInlinePlaybackStart}
-        />
-      );
-    }
-    const fileLink = resolveMarkdownLinkPresentation(image.href);
-    if (
-      (media && (media.kind === "pdf" || media.kind === "document" || media.kind === "file")) ||
-      (fileLink.kind === "file" && fileLink.line !== undefined)
-    ) {
-      const name =
-        media?.source.name ?? (fileLink.kind === "file" ? fileLink.label : gt("Open file"));
-      return (
-        <Text
-          accessibilityRole="link"
-          accessibilityLabel={gt("Open {name}", { name })}
-          onPress={() => onMarkdownLinkPress(image.href, true)}
-          style={{
-            color: markdownStyles.assistant.nativeTextStyle.linkColor,
-            fontSize: markdownStyles.assistant.nativeTextStyle.fontSize,
-            lineHeight: markdownStyles.assistant.nativeTextStyle.lineHeight,
-          }}
-        >
-          {name}
-        </Text>
-      );
-    }
-    const imageSource = classifyMarkdownImageSource(image.href, props.workspaceRoot ?? null);
-    if (imageSource._tag === "Direct") {
-      return (
-        <ThreadMarkdownImageView
-          uri={normalizeNativeMarkdownUrl(imageSource.uri)}
-          sourceKey={imageSource.uri}
-          format={
-            /\.svg(?:[?#]|$)/i.test(imageSource.uri) ||
-            imageSource.uri.startsWith("data:image/svg+xml")
-              ? "svg"
-              : undefined
-          }
-          unavailable={false}
-          alt={image.alt}
-          actionsSource={media?.source.actionsSource}
-          onPressPreview={onPressPreview}
-        />
-      );
-    }
-    if (
-      media?.kind !== "image" ||
-      !("resource" in media.source) ||
-      media.source.resource._tag !== "media-file"
-    ) {
-      return <ThreadMarkdownImageUnavailable alt={image.alt} />;
-    }
-    return (
-      <ThreadMarkdownImage
-        environmentId={media.source.environmentId}
-        resource={media.source.resource}
-        alt={image.alt}
-        srcFragment={media.source.srcFragment}
-        actionsSource={media.source.actionsSource}
-        onPressPreview={onPressPreview}
-      />
-    );
-  };
-  const renderViewedImage: MarkdownImageRenderer = (image) => {
-    const viewedImage = resolveViewedImageAsset(image.href, {
-      threadId: props.threadId,
-      workspaceRoot: props.workspaceRoot,
-    });
-    const media = viewedImage
-      ? resolveMarkdownMediaPreview(image.href, {
-          environmentId: props.environmentId,
-          threadId: props.threadId,
-          workspaceRoot: props.workspaceRoot,
-          imageEmbed: true,
-        })
-      : null;
-    const actionsSource = media?.source.actionsSource;
-    return viewedImage ? (
-      <ThreadMarkdownImage
+  const renderReasoning = useCallback(
+    (text: string) => (
+      <AssistantMarkdownContent
+        markdown={text}
         environmentId={props.environmentId}
-        resource={viewedImage.resource}
-        alt={viewedImage.alt}
-        srcFragment={viewedImage.srcFragment}
-        actionsSource={
-          actionsSource && "resource" in actionsSource
-            ? { ...actionsSource, resource: viewedImage.resource }
-            : undefined
-        }
-        onPressPreview={onPressPreview}
+        markdownStyles={markdownStyles.assistant}
+        linkHandlers={markdownLinkHandlers}
+        renderImage={renderMarkdownImage}
+        skills={props.skills}
       />
-    ) : null;
-  };
-  const markdownStyles = useMarkdownStyles();
-  const renderReasoning = (text: string) => (
-    <AssistantMarkdownContent
-      markdown={text}
-      environmentId={props.environmentId}
-      markdownStyles={markdownStyles.assistant}
-      linkHandlers={markdownLinkHandlers}
-      renderImage={renderMarkdownImage}
-      skills={props.skills}
-    />
+    ),
+    [
+      markdownLinkHandlers,
+      markdownStyles.assistant,
+      props.environmentId,
+      props.skills,
+      renderMarkdownImage,
+    ],
   );
   const reviewCommentColors = useReviewCommentColors();
   const unsettledTurnId = threadFeedRunIsUnsettled(props.latestRun) ? props.latestRun.runId : null;
@@ -3811,31 +4101,58 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const [setupDetailsThreadId, setSetupDetailsThreadId] = useState<string | null>(null);
   const setupDetailsOpen = setupDetailsThreadId === props.threadId && !!props.worktreeSetup;
   const openSetupDetails = () => setSetupDetailsThreadId(props.threadId);
-  const listAppearanceData = {
-    gt,
-    setupDetailsOpen,
-    disclosureLayout,
-    reduceMotion,
-    onCiteAssistantText: props.onCiteAssistantText,
-    formatMessageTime,
-    worktreeSetup: props.worktreeSetup,
-    preparingWorktree: props.preparingWorktree,
-    dispatchingMessageId: props.dispatchingMessageId,
-    unsettledTurnId,
-    copiedRowId,
-    expandedWorkGroups,
-    expandedWorkRows,
-    workRowSizing,
-    iconSubtleColor,
-    markdownStyles,
-    reviewCommentColors,
-    themeAppearance,
-    userBubbleColor,
-    viewportWidth,
-    contentWidth,
-    skills: props.skills,
-    workflowOpening,
-  };
+  const listAppearanceData = useMemo(
+    () => ({
+      gt,
+      setupDetailsOpen,
+      disclosureLayout,
+      reduceMotion,
+      onCiteAssistantText: props.onCiteAssistantText,
+      formatMessageTime,
+      worktreeSetup: props.worktreeSetup,
+      preparingWorktree: props.preparingWorktree,
+      dispatchingMessageId: props.dispatchingMessageId,
+      unsettledTurnId,
+      copiedRowId,
+      expandedWorkGroups,
+      expandedWorkRows,
+      workRowSizing,
+      iconSubtleColor,
+      markdownStyles,
+      reviewCommentColors,
+      themeAppearance,
+      userBubbleColor,
+      viewportWidth,
+      contentWidth,
+      skills: props.skills,
+      workflowOpening,
+    }),
+    [
+      gt,
+      setupDetailsOpen,
+      disclosureLayout,
+      reduceMotion,
+      props.onCiteAssistantText,
+      formatMessageTime,
+      props.worktreeSetup,
+      props.preparingWorktree,
+      props.dispatchingMessageId,
+      unsettledTurnId,
+      copiedRowId,
+      expandedWorkGroups,
+      expandedWorkRows,
+      workRowSizing,
+      iconSubtleColor,
+      markdownStyles,
+      reviewCommentColors,
+      themeAppearance,
+      userBubbleColor,
+      viewportWidth,
+      contentWidth,
+      props.skills,
+      workflowOpening,
+    ],
+  );
   const reportHeaderMaterialVisibility = (visible: boolean) => {
     if (headerMaterialVisibleRef.current === visible) {
       return;
@@ -3850,19 +4167,27 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // still leave it hundreds of points short of the end; isAtEnd stays true through that.
   const settling = props.feed.length > 0 && landedListKey !== feedThreadKey;
   const landingFallback = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const reportMetrics = (ready: boolean) => {
+  const reportMetrics = (ready: boolean): boolean => {
     const state = listRef.current?.getState();
-    if (!state) return;
+    if (!state) return false;
+    let settled = !settling;
     if (
       settling &&
       ready &&
       (state.distanceFromEnd <= 2 || !state.isFollowingEnd || props.jumpToMessageId)
     ) {
+      if (landingFallback.current !== null) {
+        clearTimeout(landingFallback.current);
+        landingFallback.current = null;
+      }
+      onFeedSettled(feedThreadKey);
       setLandedListKey(feedThreadKey);
+      settled = true;
     }
     // Offset 0 before the first positioning, and the gaps while rows measure in, are not the
     // user leaving the end; only a scroll away stops end following.
     onIsAtEndChange?.(settling || state.isAtEnd || state.isFollowingEnd);
+    return settled;
   };
   const handleMetricsChange = () => reportMetrics(loadedListKey === feedThreadKey);
   const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -3871,22 +4196,6 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     );
     handleMetricsChange();
   };
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the list's end state to report it to the parent
-  useLayoutEffect(() => {
-    const state = listRef.current?.getState();
-    if (!state) return;
-    handleMetricsChange();
-    const stops = [
-      state.listen("isAtEnd", handleMetricsChange),
-      state.listen("isFollowingEnd", handleMetricsChange),
-      state.listen("totalSize", handleMetricsChange),
-      state.listen("footerSize", handleMetricsChange),
-      state.listen("headerSize", handleMetricsChange),
-    ];
-    return () => {
-      for (const stop of stops) stop();
-    };
-  }, [listRef, handleMetricsChange]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the landing fallback timer when the feed unmounts
   useEffect(
     () => () => {
@@ -3981,7 +4290,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const handleViewportLayout = (event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
     const nextHeight = Math.round(event.nativeEvent.layout.height);
-    if (splitLayout) lastSplitViewport = { windowWidth, width: nextWidth, height: nextHeight };
+    recordViewportLayout(splitLayout, windowWidth, windowHeight, nextWidth, nextHeight);
     setViewportWidth((current) => (Math.abs(current - nextWidth) > 1 ? nextWidth : current));
     setViewportHeight((current) => (Math.abs(current - nextHeight) > 1 ? nextHeight : current));
   };
@@ -3992,8 +4301,11 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     (entry) => (entry.type === "message" ? entry.id : null),
     { anchorOffset: anchorTopInset + CHAT_LIST_ANCHOR_OFFSET },
   );
-  const failedRunIds = failedFeedRunIds(props.feed, props.latestRun);
-  const terminalAssistantMessageIds = (() => {
+  const failedRunIds = useMemo(
+    () => failedFeedRunIds(props.feed, props.latestRun),
+    [props.feed, props.latestRun],
+  );
+  const terminalAssistantMessageIds = useMemo(() => {
     const terminalIdsByTurn = new Map<RunId, string>();
     for (const entry of props.feed) {
       if (entry.type === "message" && entry.message.role === "assistant" && entry.message.runId) {
@@ -4001,7 +4313,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       }
     }
     return new Set(terminalIdsByTurn.values());
-  })();
+  }, [props.feed]);
   // An interrupted run unfolds; a run that is no longer latest folds back.
   const [previousLatestRun, setPreviousLatestRun] = useState(props.latestRun);
   if (previousLatestRun !== props.latestRun) {
@@ -4189,11 +4501,6 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     });
   };
 
-  const onPressPreview = (source: FilePreviewSource) => {
-    markdownLinkRequest.current?.abort();
-    openPreview(markdownLinkScope, { file: source });
-  };
-
   // Without this, every row above the viewport is assumed to be
   // estimatedItemSize tall, and scrolling up through unmeasured content
   // corrects each row's height as it mounts — the feed visibly jumps.
@@ -4356,20 +4663,6 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     </DisclosureRow>
   );
 
-  if (props.contentPresentation.kind === "unavailable" && props.queuedMessages.length === 0) {
-    return (
-      <View style={{ flex: 1, marginLeft: contentLeftInset, marginRight: contentRightInset }}>
-        <ThreadFeedPlaceholder
-          title={props.contentPresentation.title}
-          detail={props.contentPresentation.detail}
-          topInset={topContentInset}
-          bottomInset={bottomContentInset}
-          horizontalPadding={horizontalPadding}
-        />
-      </View>
-    );
-  }
-
   return (
     <PresentationSource identifier={fileShareSourceIdentifier} style={{ flex: 1 }}>
       <View className="flex-1" onLayout={handleViewportLayout}>
@@ -4380,6 +4673,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
           className="flex-1"
           style={splitLayout && viewportWidth > 0 ? { width: viewportWidth } : undefined}
         >
+          <ThreadFeedMetricsListener listRef={listRef} onMetricsChange={handleMetricsChange} />
           {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- ThreadFeedScrollView is passed through the iOS-only spread below; the prop rejects undefined. */}
           <KeyboardAwareLegendList
             ref={attachList}
@@ -4402,7 +4696,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             extraData={listAppearanceData}
             renderItem={renderItem}
             viewabilityConfig={THREAD_MEDIA_VIEWABILITY_CONFIG}
-            keyExtractor={(entry) => entry.id}
+            keyExtractor={feedRowKeyExtractor}
             getItemType={(entry) => {
               // Same container as the live fold that replaces it.
               if (entry.type === "pending-fold") return "run-fold";
@@ -4438,9 +4732,21 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             initialScrollAtEnd
             onReady={() => {
               setLoadedListKey(feedThreadKey);
-              reportMetrics(true);
-              // Never leave the feed hidden if end following stalls short of the end.
-              landingFallback.current = setTimeout(() => setLandedListKey(feedThreadKey), 1000);
+              if (landingFallback.current !== null) {
+                clearTimeout(landingFallback.current);
+                landingFallback.current = null;
+              }
+              if (!reportMetrics(true)) {
+                if (props.feed.length === 0) onFeedSettled(feedThreadKey);
+                // Never leave the feed hidden if end following stalls short of the end.
+                landingFallback.current = setTimeout(() => {
+                  landingFallback.current = null;
+                  onFeedSettled(feedThreadKey);
+                  setLandedListKey((current) =>
+                    current === feedThreadKey ? current : feedThreadKey,
+                  );
+                }, 400);
+              }
             }}
             onLayout={handleMetricsChange}
             onItemSizeChanged={handleItemSizeChanged}
@@ -4521,6 +4827,30 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     </PresentationSource>
   );
 });
+
+function ThreadFeedMetricsListener(props: {
+  readonly listRef: RefObject<LegendListRef | null>;
+  readonly onMetricsChange: () => void;
+}) {
+  const { listRef, onMetricsChange } = props;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the list's end state once LegendList mounts
+  useLayoutEffect(() => {
+    const state = listRef.current?.getState();
+    if (!state) return;
+    onMetricsChange();
+    const stops = [
+      state.listen("isAtEnd", onMetricsChange),
+      state.listen("isFollowingEnd", onMetricsChange),
+      state.listen("totalSize", onMetricsChange),
+      state.listen("footerSize", onMetricsChange),
+      state.listen("headerSize", onMetricsChange),
+    ];
+    return () => {
+      for (const stop of stops) stop();
+    };
+  }, [listRef, onMetricsChange]);
+  return null;
+}
 
 function ThreadFeedLoadEarlierControl(props: ThreadFeedHistoryControls) {
   const gt = useGT();

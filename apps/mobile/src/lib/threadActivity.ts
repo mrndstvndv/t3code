@@ -85,7 +85,7 @@ import {
 } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import { msg } from "gt-react-native";
-import { m, type MessageResolver } from "../i18n/messages";
+import { getActiveLocale, m, type MessageResolver } from "../i18n/messages";
 import {
   IDLE_COMPACTION_TITLES,
   IDLE_COMPACTING_LABELS,
@@ -285,6 +285,78 @@ export interface ThreadFeedLatestRun {
 /** Long Android headers can ANR despite one-line display; cap labels only, preserving expanded and copied text. */
 const WORK_LOG_LABEL_MAX_LENGTH = 200;
 
+const MSG_THINKING = msg("Thinking");
+const MSG_THOUGHT = msg("Thought");
+const MSG_COMMAND = msg("Command", { $context: "noun, a shell command the agent ran" });
+const MSG_FILE_CHANGE = msg("File change");
+const MSG_FILE_SEARCH = msg("File search");
+const MSG_WEB_SEARCH = msg("Web search");
+const MSG_TOOL = msg("Tool", { $context: "noun, an agent tool call" });
+const MSG_READ_FILE = msg("Read file");
+const MSG_SEARCHED_FILES = msg("Searched files");
+const MSG_SEARCHED_WEB = msg("Searched the web");
+const MSG_APPROVAL_REQUESTED = msg("Approval requested");
+const MSG_INPUT_REQUESTED = msg("Input requested");
+const MSG_CHECKPOINT_CAPTURED = msg("Checkpoint captured");
+const MSG_INTERRUPT_REQUESTED = msg("Interrupt requested");
+const MSG_RUN_INTERRUPTED = msg("Run interrupted");
+const MSG_USAGE_LIMIT_REACHED = msg("Usage limit reached");
+const MSG_PROVIDER_ERROR = msg("Provider error");
+const MSG_CONTEXT_HANDED_OFF = msg("Context handed off");
+const MSG_THREAD_FORKED = msg("Thread forked");
+const MSG_THREAD_CREATED = msg("Thread created");
+const MSG_TOOL_CALL = msg("Tool call");
+const MSG_PROPOSED_PLAN = msg("Proposed plan");
+const MSG_PLAN_UPDATED = msg("Plan updated");
+const MSG_USER_MESSAGE = msg("User message");
+const MSG_ASSISTANT_MESSAGE = msg("Assistant message");
+const MSG_SUBAGENT = msg("Subagent");
+const MSG_WORKING = msg("Working");
+const MSG_WORKED = msg("Worked");
+const MSG_CONTINUED = msg("Continued");
+const MSG_YOU_STOPPED_RESPONSE = msg("You stopped this response");
+const MSG_EARLIER_WORK = msg("Earlier work");
+const MSG_COMPACTING = msg("Compacting…");
+
+const isoFormatCache = new WeakMap<object, string>();
+
+function formatIsoCached(value: DateTime.DateTime): string {
+  let cached = isoFormatCache.get(value);
+  if (cached === undefined) {
+    cached = DateTime.formatIso(value);
+    isoFormatCache.set(value, cached);
+  }
+  return cached;
+}
+
+const staticResolvedMessageCache = new WeakMap<MessageResolver, Map<string, Map<string, string>>>();
+
+// Caching zero-variable resolve(msg(...)) calls avoids repeated gt-i18n JSON decode + ICU parsing per item.
+function cachedMessageResolver(resolve: MessageResolver, locale?: string): MessageResolver {
+  const localeKey = locale ?? (resolve === m ? getActiveLocale() : "");
+  let byLocale = staticResolvedMessageCache.get(resolve);
+  if (!byLocale) {
+    byLocale = new Map();
+    staticResolvedMessageCache.set(resolve, byLocale);
+  }
+  let table = byLocale.get(localeKey);
+  if (!table) {
+    table = new Map();
+    byLocale.set(localeKey, table);
+  }
+  return ((message: string | null | undefined, variables?: Record<string, unknown>) => {
+    if (message == null || variables !== undefined) {
+      return resolve(message as string, variables as Parameters<MessageResolver>[1]);
+    }
+    let cached = table.get(message);
+    if (cached === undefined) {
+      cached = resolve(message);
+      table.set(message, cached);
+    }
+    return cached;
+  }) as MessageResolver;
+}
+
 function compactWorkEntryText(value: string): string {
   return truncate(value.replace(/\s+/gu, " "), WORK_LOG_LABEL_MAX_LENGTH);
 }
@@ -297,8 +369,8 @@ export function workEntryRowLabel(
   if (entry.itemType === "fork") return entry.label;
   if (expanded && entry.itemType === "reasoning")
     return entry.toolLifecycleStatus === "inProgress"
-      ? resolve(msg("Thinking"))
-      : resolve(msg("Thought"));
+      ? resolve(MSG_THINKING)
+      : resolve(MSG_THOUGHT);
   const presentation = resolveWorkEntryToolPresentation(entry, undefined, resolve);
   if (presentation) return presentation.displayName;
   if (entry.command?.trim()) return compactWorkEntryText(commandDisplayText(entry.command));
@@ -330,7 +402,7 @@ export function workEntryRowLabel(
         resolve,
       );
     }
-    if (!expanded) return resolve(msg("Read file"));
+    if (!expanded) return resolve(MSG_READ_FILE);
   }
   const preview =
     entry.command ??
@@ -416,7 +488,7 @@ export function threadFeedCompactionLabels(
             ? undefined
             : {
                 title: resolve(msg("Context compacted after {age} idle", { age })),
-                compacting: resolve(msg("Compacting…")),
+                compacting: resolve(MSG_COMPACTING),
               });
         if (labels) labelsByEntryId.set(entry.id, labels);
         pendingResumeAgeByRunId.delete(entry.runId);
@@ -550,7 +622,10 @@ function itemWorkLogTone(item: OrchestrationV2TurnItem): WorkLogPresentationEntr
   }
 }
 
-function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
+function itemIcon(
+  item: OrchestrationV2TurnItem,
+  dynamicToolKind?: ReturnType<typeof classifyToolActivity>,
+): ThreadFeedActivity["icon"] {
   if (item.type === "notification") {
     const source = item.source;
     switch (source.kind) {
@@ -570,10 +645,12 @@ function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
     }
   }
   if (item.type === "dynamic_tool") {
-    const classified = classifyToolActivity({
-      itemType: "dynamic_tool_call",
-      data: { toolName: item.toolName ?? undefined, input: item.input },
-    });
+    const classified =
+      dynamicToolKind ??
+      classifyToolActivity({
+        itemType: "dynamic_tool_call",
+        data: { toolName: item.toolName ?? undefined, input: item.input },
+      });
     if (classified === "read") {
       return "eye";
     }
@@ -644,6 +721,7 @@ function itemSummary(
   item: OrchestrationV2TurnItem,
   toolPresentation: T3McpToolPresentation | null,
   resolve: MessageResolver,
+  dynamicToolKind?: ReturnType<typeof classifyToolActivity>,
 ): string {
   if (item.type === "notification") return item.summary;
   if (item.type === "system_notice") return item.message;
@@ -652,14 +730,13 @@ function itemSummary(
     (item.type === "dynamic_tool"
       ? dynamicToolTitle(item.toolName, item.input, item.title, resolve)
       : undefined) ?? item.title?.trim();
-  if (item.type === "subagent")
-    return formatSubagentDisplayTitle(title || resolve(msg("Subagent")));
+  if (item.type === "subagent") return formatSubagentDisplayTitle(title || resolve(MSG_SUBAGENT));
   if (title) return toolPresentation?.displayName ?? capitalizePhrase(title);
   switch (item.type) {
     case "reasoning":
-      return resolve(msg("Thinking"));
+      return resolve(MSG_THINKING);
     case "command_execution":
-      return resolve(msg("Command", { $context: "noun, a shell command the agent ran" }));
+      return resolve(MSG_COMMAND);
     case "file_change":
       return item.changes !== undefined && item.changes.length > 1
         ? resolve(
@@ -670,39 +747,41 @@ function itemSummary(
         : resolve(msg("Changed {fileName}", { fileName: item.fileName }));
     case "file_search":
       return (
-        item.title?.trim() || formatSearchToolLabel(item, resolve) || resolve(msg("Searched files"))
+        item.title?.trim() || formatSearchToolLabel(item, resolve) || resolve(MSG_SEARCHED_FILES)
       );
     case "web_search":
-      return resolve(msg("Searched the web"));
+      return resolve(MSG_SEARCHED_WEB);
     case "approval_request":
-      return resolve(msg("Approval requested"));
+      return resolve(MSG_APPROVAL_REQUESTED);
     case "user_input_request":
-      return resolve(msg("Input requested"));
+      return resolve(MSG_INPUT_REQUESTED);
     case "checkpoint":
-      return resolve(msg("Checkpoint captured"));
+      return resolve(MSG_CHECKPOINT_CAPTURED);
     case "run_interrupt_request":
-      return resolve(msg("Interrupt requested"));
+      return resolve(MSG_INTERRUPT_REQUESTED);
     case "run_interrupt_result":
-      return resolve(msg("Run interrupted"));
+      return resolve(MSG_RUN_INTERRUPTED);
     case "error":
       return item.failure.class === "usage_limit"
-        ? resolve(msg("Usage limit reached"))
-        : resolve(msg("Provider error"));
+        ? resolve(MSG_USAGE_LIMIT_REACHED)
+        : resolve(MSG_PROVIDER_ERROR);
     case "handoff":
-      return resolve(msg("Context handed off"));
+      return resolve(MSG_CONTEXT_HANDED_OFF);
     case "fork":
-      return resolve(msg("Thread forked"));
+      return resolve(MSG_THREAD_FORKED);
     case "thread_created":
-      return resolve(msg("Thread created"));
+      return resolve(MSG_THREAD_CREATED);
     case "secret_request":
       return item.label;
     case "link_request":
       return resolve(msg("Link {target}", { target: linkRequestTargetName(item, resolve) }));
     case "dynamic_tool": {
-      const classified = classifyToolActivity({
-        itemType: "dynamic_tool_call",
-        data: { toolName: item.toolName ?? undefined, input: item.input },
-      });
+      const classified =
+        dynamicToolKind ??
+        classifyToolActivity({
+          itemType: "dynamic_tool_call",
+          data: { toolName: item.toolName ?? undefined, input: item.input },
+        });
       if (classified === "read") {
         const [path] = collectToolFilePaths({ input: item.input });
         return formatReadToolLabel(path ?? "", 0, resolve);
@@ -711,19 +790,19 @@ function itemSummary(
         return (
           formatSearchToolLabel({ input: item.input }, resolve) ??
           item.toolName ??
-          resolve(msg("Tool call"))
+          resolve(MSG_TOOL_CALL)
         );
       }
-      return toolPresentation?.displayName ?? item.toolName ?? resolve(msg("Tool call"));
+      return toolPresentation?.displayName ?? item.toolName ?? resolve(MSG_TOOL_CALL);
     }
     case "proposed_plan":
-      return resolve(msg("Proposed plan"));
+      return resolve(MSG_PROPOSED_PLAN);
     case "todo_list":
-      return resolve(msg("Plan updated"));
+      return resolve(MSG_PLAN_UPDATED);
     case "user_message":
-      return resolve(msg("User message"));
+      return resolve(MSG_USER_MESSAGE);
     case "assistant_message":
-      return resolve(msg("Assistant message"));
+      return resolve(MSG_ASSISTANT_MESSAGE);
   }
 }
 
@@ -817,8 +896,7 @@ function toWorkLogEntry(
         ...common,
         command: item.input,
         rawCommand: item.input,
-        toolTitle:
-          title ?? resolve(msg("Command", { $context: "noun, a shell command the agent ran" })),
+        toolTitle: title ?? resolve(MSG_COMMAND),
         toolData: item,
       };
     case "file_change":
@@ -827,21 +905,21 @@ function toWorkLogEntry(
         changedFiles: item.changes?.length
           ? item.changes.map((change) => change.path)
           : [item.fileName],
-        toolTitle: title ?? resolve(msg("File change")),
+        toolTitle: title ?? resolve(MSG_FILE_CHANGE),
         toolData: item,
       };
     case "file_search":
       return {
         ...common,
         ...(item.pattern ? { detail: item.pattern } : {}),
-        toolTitle: title ?? resolve(msg("File search")),
+        toolTitle: title ?? resolve(MSG_FILE_SEARCH),
         toolData: item,
       };
     case "web_search":
       return {
         ...common,
         ...(item.patterns?.length ? { detail: item.patterns.join(", ") } : {}),
-        toolTitle: title ?? resolve(msg("Web search")),
+        toolTitle: title ?? resolve(MSG_WEB_SEARCH),
         toolData: item,
       };
     case "checkpoint":
@@ -856,8 +934,7 @@ function toWorkLogEntry(
     case "dynamic_tool":
       return {
         ...common,
-        toolTitle:
-          title ?? item.toolName ?? resolve(msg("Tool", { $context: "noun, an agent tool call" })),
+        toolTitle: title ?? item.toolName ?? resolve(MSG_TOOL),
         toolData: { input: item.input, output: item.output },
       };
     default:
@@ -885,12 +962,19 @@ function toFeedActivity(
   row: OrchestrationV2ProjectedTurnItem,
   attemptId: RunAttemptId | null,
   resolve: MessageResolver,
+  createdAt: string = formatIsoCached(row.item.startedAt ?? row.item.updatedAt),
 ): ThreadFeedActivity {
   const item = row.item;
+  const dynamicToolKind =
+    item.type === "dynamic_tool"
+      ? classifyToolActivity({
+          itemType: "dynamic_tool_call",
+          data: { toolName: item.toolName ?? undefined, input: item.input },
+        })
+      : undefined;
   const toolPresentation = itemToolPresentation(item, resolve);
-  const summary = itemSummary(item, toolPresentation, resolve);
+  const summary = itemSummary(item, toolPresentation, resolve, dynamicToolKind);
   const detail = item.type === "notification" ? null : itemPreview(item, resolve);
-  const createdAt = DateTime.formatIso(item.startedAt ?? item.updatedAt);
   const workEntry = toWorkLogEntry(item, createdAt, summary, detail, resolve);
   const readPaths =
     item.type === "dynamic_tool" && toolGroupAction(workEntry) === "read"
@@ -930,7 +1014,7 @@ function toFeedActivity(
     fetchesDetail: turnItemNeedsDetailFetch(item),
     getFullDetail,
     getCopyText,
-    icon: workEntry.toolSurface ?? itemIcon(item),
+    icon: workEntry.toolSurface ?? itemIcon(item, dynamicToolKind),
     logo: toolPresentation?.logo ?? null,
     toolLike: itemIsToolLike(item),
     prominent: itemIsProminent(item) || (item.type === "error" && item.status === "failed"),
@@ -1349,10 +1433,10 @@ function deriveThreadFeedRunFolds(
     const label = interrupted
       ? duration
         ? resolve(msg("You stopped after {duration}", { duration }))
-        : resolve(msg("You stopped this response"))
+        : resolve(MSG_YOU_STOPPED_RESPONSE)
       : duration
         ? resolve(msg("Worked for {duration}", { duration }))
-        : resolve(msg("Worked"));
+        : resolve(MSG_WORKED);
     // The top row keeps the whole turn's time. Work after a steer folds under
     // its own row below that steer, keyed apart so each segment opens alone.
     const segments = [
@@ -1377,7 +1461,7 @@ function deriveThreadFeedRunFolds(
               ? resolve(
                   msg("Continued for {duration}", { duration: formatDuration(segmentMs, resolve) }),
                 )
-              : resolve(msg("Continued")),
+              : resolve(MSG_CONTINUED),
         };
       }),
     ];
@@ -1417,7 +1501,7 @@ function deriveThreadFeedRunFolds(
       runId: RunId.make(`deferred-work:${entry.id}`),
       createdAt: entry.createdAt,
       hiddenEntryIds: new Set([entry.id]),
-      label: resolve(msg("Earlier work")),
+      label: resolve(MSG_EARLIER_WORK),
       deferredWorkItemIds,
     });
   }
@@ -1713,6 +1797,21 @@ export function deriveThreadFeedPresentation(
   locale?: string,
 ): ThreadFeedEntry[] {
   const previous = cache?.presentation ?? null;
+  if (
+    previous !== null &&
+    previous.feed === feed &&
+    previous.locale === locale &&
+    latestRunsEqual(previous.latestRun, latestRun) &&
+    previous.activeWorkStartedAt === activeWorkStartedAt &&
+    previous.runlessWorkActive === runlessWorkActive &&
+    previous.display.toolCallVisibility === display.toolCallVisibility &&
+    previous.display.revealedMessageId === display.revealedMessageId &&
+    setsEqual(previous.expandedRunIds, expandedRunIds) &&
+    setsEqual(previous.expandedWorkGroupIds, expandedWorkGroupIds)
+  ) {
+    return previous.rows as ThreadFeedEntry[];
+  }
+  const cachedResolve = cachedMessageResolver(resolve, locale);
   const restart = presentationRestart(
     previous,
     feed,
@@ -1814,7 +1913,7 @@ export function deriveThreadFeedPresentation(
         latestRun,
         isWorking && runlessWorkActive,
         failedRunIds,
-        resolve,
+        cachedResolve,
       );
   const collapsedEntryIds = new Set<string>();
   for (const fold of foldsByAnchorId.values()) {
@@ -1837,7 +1936,7 @@ export function deriveThreadFeedPresentation(
     activeWorkStartedAt !== null &&
     liveRunId !== null &&
     !compactionCommandRunIds.has(liveRunId)
-      ? liveRunFoldRow(liveRunId, activeWorkStartedAt, resolve)
+      ? liveRunFoldRow(liveRunId, activeWorkStartedAt, cachedResolve)
       : null;
   let liveFoldPlaced = false;
   // Earlier turns can hold the run's own items (a subagent it continued), so wait for its prompt.
@@ -1937,7 +2036,7 @@ export function deriveThreadFeedPresentation(
         activeRunId,
         isWorking,
         isActiveTailGroup,
-        resolve,
+        cachedResolve,
         locale,
       );
     }
@@ -1963,13 +2062,13 @@ export function deriveThreadFeedPresentation(
         activeWorkStartedAt,
         activeRunId,
         waitingOn > 0
-          ? waitingOnSubagentsLabel(waitingOn, resolve)
+          ? waitingOnSubagentsLabel(waitingOn, cachedResolve)
           : zen
             ? liveAnswerPreview(feed)
             : null,
         latestRun?.providerStartingLabelMsg === undefined
           ? latestRun?.providerStartingLabel
-          : resolve(latestRun.providerStartingLabelMsg),
+          : cachedResolve(latestRun.providerStartingLabelMsg),
       ),
     );
   }
@@ -2092,7 +2191,7 @@ function runningSubagentsAtRunTail(feed: ReadonlyArray<ThreadFeedEntry>, runId: 
 let cachedLiveRunFoldRow: Extract<ThreadFeedEntry, { readonly type: "run-fold" }> | null = null;
 
 function liveRunFoldRow(runId: RunId, startedAt: string, resolve: MessageResolver) {
-  const label = resolve(msg("Working"));
+  const label = resolve(MSG_WORKING);
   if (
     cachedLiveRunFoldRow?.runId !== runId ||
     cachedLiveRunFoldRow.workingSince !== startedAt ||
@@ -2468,6 +2567,29 @@ export function createThreadFeedCache(): ThreadFeedCache {
   return { feedBuild: null, presentation: null };
 }
 
+const SHARED_FEED_CACHE_MAX_THREADS = 16;
+const sharedThreadFeedCaches = new Map<string, ThreadFeedCache>();
+
+/**
+ * Bounded per-thread LRU cache for `buildThreadFeed`, so reopening a recent thread
+ * reuses its cached feed build without evicting other active threads.
+ */
+export function getSharedThreadFeedCache(threadKey: string): ThreadFeedCache {
+  const existing = sharedThreadFeedCaches.get(threadKey);
+  if (existing !== undefined) {
+    sharedThreadFeedCaches.delete(threadKey);
+    sharedThreadFeedCaches.set(threadKey, existing);
+    return existing;
+  }
+  if (sharedThreadFeedCaches.size >= SHARED_FEED_CACHE_MAX_THREADS) {
+    const oldestKey = sharedThreadFeedCaches.keys().next().value;
+    if (oldestKey !== undefined) sharedThreadFeedCaches.delete(oldestKey);
+  }
+  const created = createThreadFeedCache();
+  sharedThreadFeedCaches.set(threadKey, created);
+  return created;
+}
+
 function setsEqual<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): boolean {
   if (left.size !== right.size) return false;
   for (const value of left) if (!right.has(value)) return false;
@@ -2541,20 +2663,45 @@ export function buildThreadFeed(
   },
 ): ThreadFeedEntry[] {
   const anchoredMessages = options?.anchoredMessages ?? [];
-  const resolve = options?.resolve ?? m;
   const locale = options?.locale;
-  const attemptByRootNodeId = new Map(
-    (options?.attempts ?? []).map((attempt) => [attempt.rootNodeId, attempt] as const),
-  );
-  const nodeById = new Map((options?.nodes ?? []).map((node) => [node.id, node] as const));
+  const resolve = cachedMessageResolver(options?.resolve ?? m, locale);
+  const cache = options?.cache;
+  const previous = cache?.feedBuild ?? null;
+  if (
+    previous !== null &&
+    anchoredMessages.length === 0 &&
+    previous.rows === visibleTurnItems &&
+    previous.locale === locale &&
+    previous.attempts === options?.attempts &&
+    previous.nodes === options?.nodes &&
+    checkpointSummariesEqual(previous.checkpointSummaries, options?.checkpointSummaries)
+  ) {
+    return previous.feed as ThreadFeedEntry[];
+  }
+  const hasAttempts = (options?.attempts?.length ?? 0) > 0;
+  const attemptByRootNodeId = hasAttempts
+    ? new Map(options!.attempts!.map((attempt) => [attempt.rootNodeId, attempt] as const))
+    : null;
+  const nodeById =
+    hasAttempts && (options?.nodes?.length ?? 0) > 0
+      ? new Map(options!.nodes!.map((node) => [node.id, node] as const))
+      : null;
   const resolveAttemptId = (item: OrchestrationV2TurnItem): RunAttemptId | null => {
-    if (item.nodeId === null || item.runId === null) return null;
-    let nodeId: OrchestrationV2ExecutionNode["id"] | null = item.nodeId;
-    const visited = new Set<OrchestrationV2ExecutionNode["id"]>();
+    if (attemptByRootNodeId === null || item.nodeId === null || item.runId === null) return null;
+    const directAttempt = attemptByRootNodeId.get(item.nodeId);
+    if (directAttempt?.runId === item.runId) return directAttempt.id;
+    if (nodeById === null) return null;
+    const firstNode = nodeById.get(item.nodeId);
+    if (firstNode === undefined) return null;
+    const firstRootAttempt = attemptByRootNodeId.get(firstNode.rootNodeId);
+    if (firstRootAttempt?.runId === item.runId) return firstRootAttempt.id;
+    let nodeId = firstNode.parentNodeId;
+    if (nodeId === null || nodeId === item.nodeId) return null;
+    const visited = new Set<OrchestrationV2ExecutionNode["id"]>([item.nodeId]);
     while (nodeId !== null && !visited.has(nodeId)) {
       visited.add(nodeId);
-      const directAttempt = attemptByRootNodeId.get(nodeId);
-      if (directAttempt?.runId === item.runId) return directAttempt.id;
+      const attempt = attemptByRootNodeId.get(nodeId);
+      if (attempt?.runId === item.runId) return attempt.id;
       const node = nodeById.get(nodeId);
       if (node === undefined) return null;
       const rootAttempt = attemptByRootNodeId.get(node.rootNodeId);
@@ -2568,6 +2715,10 @@ export function buildThreadFeed(
   // An answer that started a later run stays a normal message at that run's position.
   const foldedAnswerRunIdByMessageId = new Map<string, RunId | null>();
   const delegatedChildrenByRun = new Map<RunId, Set<string>>();
+  // A stopped compaction's own row already says it stopped. A `/compact` run stopped
+  // before its provider started has no such row, so it keeps the interrupted one.
+  const compactPromptRunIds = new Set<RunId>();
+  const compactedRunIds = new Set<RunId>();
   for (const { item } of visibleTurnItems) {
     if (item.type === "user_input_request" && item.questionAnswer) {
       foldedAnswerRunIdByMessageId.set(`async-answer:${item.questionAnswer.requestId}`, item.runId);
@@ -2575,11 +2726,15 @@ export function buildThreadFeed(
       const children = delegatedChildrenByRun.get(item.runId) ?? new Set<string>();
       children.add(item.subagentId);
       delegatedChildrenByRun.set(item.runId, children);
+    } else if (item.runId !== null) {
+      if (item.type === "user_message" && isCompactionCommandMessage({ role: "user", ...item })) {
+        compactPromptRunIds.add(item.runId);
+      } else if (item.type === "compaction") {
+        compactedRunIds.add(item.runId);
+      }
     }
   }
 
-  const cache = options?.cache;
-  const previous = cache?.feedBuild ?? null;
   let restartIndex = -1;
   if (
     previous !== null &&
@@ -2603,18 +2758,6 @@ export function buildThreadFeed(
 
   const entries: RawThreadFeedEntry[] = [];
   const entryRows: number[] = [];
-  // A stopped compaction's own row already says it stopped. A `/compact` run stopped
-  // before its provider started has no such row, so it keeps the interrupted one.
-  const compactPromptRunIds = new Set<RunId>();
-  const compactedRunIds = new Set<RunId>();
-  for (const { item } of visibleTurnItems) {
-    if (item.runId === null) continue;
-    if (item.type === "user_message" && isCompactionCommandMessage({ role: "user", ...item })) {
-      compactPromptRunIds.add(item.runId);
-    } else if (item.type === "compaction") {
-      compactedRunIds.add(item.runId);
-    }
-  }
   for (let index = restart?.row ?? 0; index < visibleTurnItems.length; index += 1) {
     const row = visibleTurnItems[index]!;
     const item = row.item;
@@ -2649,7 +2792,7 @@ export function buildThreadFeed(
       }
       continue;
     }
-    const createdAt = DateTime.formatIso(item.startedAt ?? item.updatedAt);
+    const createdAt = formatIsoCached(item.startedAt ?? item.updatedAt);
     const render =
       item.type === "dynamic_tool" && item.status === "completed"
         ? htmlRenderFromToolItem(item)
@@ -2685,7 +2828,10 @@ export function buildThreadFeed(
       continue;
     }
     if (item.type === "user_message" || item.type === "assistant_message") {
-      const updatedAt = DateTime.formatIso(item.updatedAt);
+      const updatedAt =
+        item.startedAt === null || item.startedAt === item.updatedAt
+          ? createdAt
+          : formatIsoCached(item.updatedAt);
       const entry: RawThreadFeedEntry = {
         type: "message",
         id: item.messageId,
@@ -2721,7 +2867,7 @@ export function buildThreadFeed(
       entryRows.push(index);
       continue;
     }
-    const activity = toFeedActivity(row, attemptId, resolve);
+    const activity = toFeedActivity(row, attemptId, resolve, createdAt);
     const rowEntries: RawThreadFeedEntry[] = [
       { type: "activity", id: activity.id, createdAt, runId: item.runId, activity },
     ];
@@ -2745,61 +2891,70 @@ export function buildThreadFeed(
       entryRows.push(index);
     }
   }
-  const retainedMessageIds = new Set([
-    ...foldedAnswerRunIdByMessageId.keys(),
-    ...entries.flatMap((entry) => (entry.type === "message" ? [entry.id] : [])),
-  ]);
-  const appendLocalMessage = (message: LocalThreadMessage): RawThreadFeedEntry => {
-    const cached = localMessageEntriesCache.get(message);
-    if (cached) return cached;
-    const entry: Extract<RawThreadFeedEntry, { readonly type: "message" }> = {
-      type: "message",
-      id: message.id,
-      createdAt: message.createdAt,
-      message: {
+  if (anchoredMessages.length > 0) {
+    const retainedMessageIds = new Set([
+      ...foldedAnswerRunIdByMessageId.keys(),
+      ...entries.flatMap((entry) => (entry.type === "message" ? [entry.id] : [])),
+    ]);
+    const appendLocalMessage = (message: LocalThreadMessage): RawThreadFeedEntry => {
+      const cached = localMessageEntriesCache.get(message);
+      if (cached) return cached;
+      const entry: Extract<RawThreadFeedEntry, { readonly type: "message" }> = {
+        type: "message",
         id: message.id,
-        role: message.role === "assistant" ? "assistant" : "user",
-        text: message.text,
-        ...(message.context ? { context: message.context } : {}),
-        attachments: message.attachments ?? [],
-        runId: null,
-        streaming: message.streaming,
-        visibility: "local",
-        sourceThreadId: ThreadId.make("local-feedback"),
         createdAt: message.createdAt,
-        updatedAt: message.updatedAt,
-      },
+        message: {
+          id: message.id,
+          role: message.role === "assistant" ? "assistant" : "user",
+          text: message.text,
+          ...(message.context ? { context: message.context } : {}),
+          attachments: message.attachments ?? [],
+          runId: null,
+          streaming: message.streaming,
+          visibility: "local",
+          sourceThreadId: ThreadId.make("local-feedback"),
+          createdAt: message.createdAt,
+          updatedAt: message.updatedAt,
+        },
+      };
+      localMessageEntriesCache.set(message, entry);
+      return entry;
     };
-    localMessageEntriesCache.set(message, entry);
-    return entry;
-  };
-  for (const message of anchoredMessages) {
-    if (retainedMessageIds.has(message.id)) continue;
-    retainedMessageIds.add(message.id);
-    const entry = appendLocalMessage(message);
-    const insertionIndex = entries.findIndex(
-      (candidate) => candidate.createdAt > message.createdAt,
-    );
-    if (insertionIndex === -1) entries.push(entry);
-    else entries.splice(insertionIndex, 0, entry);
+    for (const message of anchoredMessages) {
+      if (retainedMessageIds.has(message.id)) continue;
+      retainedMessageIds.add(message.id);
+      const entry = appendLocalMessage(message);
+      const insertionIndex = entries.findIndex(
+        (candidate) => candidate.createdAt > message.createdAt,
+      );
+      if (insertionIndex === -1) entries.push(entry);
+      else entries.splice(insertionIndex, 0, entry);
+    }
   }
-  const checkpointByMessageId = new Map(
-    (options?.checkpointSummaries ?? [])
-      // A plain folder holding repositories never has a ready checkpoint of its own.
-      .filter(
-        (checkpoint) =>
-          (checkpoint.status === "ready" || checkpoint.repositories !== undefined) &&
-          turnHasChanges(checkpoint),
-      )
-      .map((checkpoint) => [checkpoint.assistantMessageId, checkpoint]),
-  );
+  const checkpointByMessageId =
+    options?.checkpointSummaries && options.checkpointSummaries.length > 0
+      ? new Map(
+          options.checkpointSummaries
+            // A plain folder holding repositories never has a ready checkpoint of its own.
+            .filter(
+              (checkpoint) =>
+                (checkpoint.status === "ready" || checkpoint.repositories !== undefined) &&
+                turnHasChanges(checkpoint),
+            )
+            .map((checkpoint) => [checkpoint.assistantMessageId, checkpoint]),
+        )
+      : null;
+  const entriesWithCheckpoints =
+    checkpointByMessageId !== null && checkpointByMessageId.size > 0
+      ? entries.map((entry) => {
+          if (entry.type !== "message" || entry.message.role !== "assistant") return entry;
+          const checkpointSummary = checkpointByMessageId.get(entry.message.id);
+          if (!checkpointSummary || checkpointSummary.runId !== entry.message.runId) return entry;
+          return { ...entry, message: { ...entry.message, checkpointSummary } };
+        })
+      : entries;
   const grouped = groupAdjacentActivities(
-    entries.map((entry) => {
-      if (entry.type !== "message" || entry.message.role !== "assistant") return entry;
-      const checkpointSummary = checkpointByMessageId.get(entry.message.id);
-      if (!checkpointSummary || checkpointSummary.runId !== entry.message.runId) return entry;
-      return { ...entry, message: { ...entry.message, checkpointSummary } };
-    }),
+    entriesWithCheckpoints,
     delegatedChildrenByRun,
     // Anchored messages shift entries away from their rows; such a build is not reused.
     anchoredMessages.length > 0

@@ -26,8 +26,12 @@ interface ToolResult {
 function readResult(value: unknown, depth = 0): ToolResult {
   if (depth > 4) return { failed: false };
   if (typeof value === "string") {
+    const trimmed = value.trimStart();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+      return { failed: false };
+    }
     try {
-      return readResult(JSON.parse(value), depth + 1);
+      return readResult(JSON.parse(trimmed), depth + 1);
     } catch {
       return { failed: false };
     }
