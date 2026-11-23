@@ -3,6 +3,7 @@
 # Usage:
 #   ./scripts/fork/build-android.sh [--clean] [--install] [--skip-terminal-lib] [--out <dir>]
 #   Publishes ../termux-ghostty's terminal AARs to mavenLocal first unless --skip-terminal-lib.
+#   Builds arm64-v8a only, with compressed native libs and resource shrinking.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -36,7 +37,7 @@ if [[ "$SKIP_TERMINAL_LIB" -eq 0 && -d "$TERMUX_GHOSTTY_DIR" ]]; then
     :terminal-emulator:publishReleasePublicationToMavenLocal \
     :terminal-compose-view:publishReleasePublicationToMavenLocal \
     :terminal-compose-session:publishReleasePublicationToMavenLocal \
-    -PtermuxTargetAbis=arm64-v8a,armeabi-v7a,x86_64)
+    -PtermuxTargetAbis=arm64-v8a)
 fi
 
 export APP_VARIANT=production
@@ -51,7 +52,12 @@ if [[ "$CLEAN_PREBUILD" -eq 1 || ! -d "$MOBILE_DIR/android" ]]; then
   (cd "$MOBILE_DIR" && pnpm exec expo "${PREBUILD_ARGS[@]}")
 fi
 
-GRADLE_ARGS=(assembleRelease)
+GRADLE_ARGS=(
+  assembleRelease
+  -PreactNativeArchitectures=arm64-v8a
+  -Pexpo.useLegacyPackaging=true
+  -Pandroid.enableShrinkResourcesInReleaseBuilds=true
+)
 if [[ "$SKIP_TERMINAL_LIB" -eq 0 && -d "$TERMUX_GHOSTTY_DIR" ]]; then
   GRADLE_ARGS+=(--refresh-dependencies)
 fi
