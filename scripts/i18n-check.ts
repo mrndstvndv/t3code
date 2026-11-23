@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off - A one-shot CI check; synchronous Node APIs keep it small.
 // Fails when a committed GT catalog drifts from the source: `gt generate` would write a different
-// en.json, or a locale catalog's keys differ from en.json. Needs no GT credentials or network.
+// en.json, or a locale catalog keeps keys en.json lacks. Fork: locales may lag en.json, since only
+// English is written by hand here. Needs no GT credentials or network.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -65,9 +66,6 @@ for (const [app, [command, ...args]] of Object.entries(GENERATE)) {
 
   for (const locale of config.locales) {
     const catalog: Catalog = readJson(NodePath.join(catalogDir, `${locale}.json`));
-    for (const key of missingFrom(source, catalog)) {
-      problems.push(`${app}: ${locale}.json is missing ${key} ${JSON.stringify(source[key])}`);
-    }
     for (const key of missingFrom(catalog, source)) {
       problems.push(`${app}: ${locale}.json has ${key}, which en.json lacks`);
     }
@@ -77,7 +75,7 @@ for (const [app, [command, ...args]] of Object.entries(GENERATE)) {
 if (problems.length > 0) {
   console.error(problems.join("\n"));
   console.error(
-    "\nRun `vp run i18n:generate` in the app, then translate any new keys in every locale catalog.",
+    "\nRun `vp run i18n:generate` in the app, and drop keys from locale catalogs that en.json lacks.",
   );
   process.exitCode = 1;
 } else {
