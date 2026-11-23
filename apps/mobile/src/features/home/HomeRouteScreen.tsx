@@ -6,11 +6,16 @@ import { useNavigation } from "@react-navigation/native";
 import { useMemo, useState } from "react";
 import { Platform } from "react-native";
 import { useGT, useMessages } from "gt-react-native";
+import { useAtomValue } from "@effect/atom-react";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 
+import { AppBar } from "../../components/ui/AppBar";
+import { useHardwareBack } from "../../lib/backHandler";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useProjects } from "../../state/entities";
+import { clearThreadSelection, threadSelectionAtom } from "../../state/thread-selection";
 import { steadyNavigationThreadShellsAtom } from "../../state/threads";
 import { useLaunchingThreads, usePendingNewTasks } from "../../state/use-pending-new-tasks";
 import { useWorkspaceState } from "../../state/workspace";
@@ -105,7 +110,20 @@ export function HomeRouteScreen() {
     renameThread,
     regenerateThreadTitle,
     unsettleThread,
+    settleThreads,
+    unsettleThreads,
   } = useThreadListActions();
+  const selectedKeys = useAtomValue(threadSelectionAtom);
+  const selecting = selectedKeys.size > 0;
+  const selectedThreads = threads.filter((thread) =>
+    selectedKeys.has(scopedThreadKey(thread.environmentId, thread.id)),
+  );
+  const settleTargets = selectedThreads.filter((thread) => thread.settledOverride !== "settled");
+  const unsettleTargets = selectedThreads.filter((thread) => thread.settledOverride === "settled");
+  useHardwareBack(selecting, () => {
+    clearThreadSelection();
+    return true;
+  });
   const pendingTasks = usePendingNewTasks();
   const { openPendingTask, confirmDeletePendingTask } =
     usePendingTaskListActions(selectThreadRoute);
@@ -161,32 +179,72 @@ export function HomeRouteScreen() {
   }
 
   return (
-    <AndroidHomeFabLayout onStartNewTask={startNewTask}>
+    <AndroidHomeFabLayout disabled={selecting} onStartNewTask={startNewTask}>
       <>
-        <WorkspaceListHeader
-          accessibilityLabel={gt("T3 Code, Threads")}
-          onOpenEnvironments={() => openSettings(navigation, "SettingsEnvironments")}
-          search={{
-            value: searchQuery,
-            onChangeText: setSearchQuery,
-            placeholder: gt("Search", { $context: "search field placeholder" }),
-            accessibilityLabel: gt("Search threads"),
-          }}
-          filter={{
-            customized: selectedEnvironmentId !== null || selectedProjectKey !== null,
-            items: buildHomeListFilterMenuItems(
-              {
-                environments,
-                projects: projectFilterOptions,
-                selectedEnvironmentId,
-                selectedProjectKey,
-                onEnvironmentChange: setSelectedEnvironmentId,
-                onProjectChange: setSelectedProjectKey,
-              },
-              m,
-            ),
-          }}
-        />
+        {selecting ? (
+          <AppBar
+            title={gt("{count} selected", { count: selectedThreads.length })}
+            onClose={clearThreadSelection}
+            closeAccessibilityLabel={gt("Exit selection")}
+            actions={[
+              ...(settleTargets.length > 0
+                ? [
+                    {
+                      accessibilityLabel: gt(
+                        "Settle {count, plural, one {{count} thread} other {{count} threads}}",
+                        { count: settleTargets.length },
+                      ),
+                      icon: "checkmark" as const,
+                      onPress: () => {
+                        clearThreadSelection();
+                        void settleThreads(settleTargets);
+                      },
+                    },
+                  ]
+                : []),
+              ...(unsettleTargets.length > 0
+                ? [
+                    {
+                      accessibilityLabel: gt(
+                        "Un-settle {count, plural, one {{count} thread} other {{count} threads}}",
+                        { count: unsettleTargets.length },
+                      ),
+                      icon: "arrow.uturn.backward" as const,
+                      onPress: () => {
+                        clearThreadSelection();
+                        void unsettleThreads(unsettleTargets);
+                      },
+                    },
+                  ]
+                : []),
+            ]}
+          />
+        ) : (
+          <WorkspaceListHeader
+            accessibilityLabel={gt("T3 Code, Threads")}
+            onOpenEnvironments={() => openSettings(navigation, "SettingsEnvironments")}
+            search={{
+              value: searchQuery,
+              onChangeText: setSearchQuery,
+              placeholder: gt("Search", { $context: "search field placeholder" }),
+              accessibilityLabel: gt("Search threads"),
+            }}
+            filter={{
+              customized: selectedEnvironmentId !== null || selectedProjectKey !== null,
+              items: buildHomeListFilterMenuItems(
+                {
+                  environments,
+                  projects: projectFilterOptions,
+                  selectedEnvironmentId,
+                  selectedProjectKey,
+                  onEnvironmentChange: setSelectedEnvironmentId,
+                  onProjectChange: setSelectedProjectKey,
+                },
+                m,
+              ),
+            }}
+          />
+        )}
 
         <HomeScreen
           catalogState={catalogState}

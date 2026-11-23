@@ -532,6 +532,7 @@ export function HomeScreen(props: HomeScreenProps) {
       <ThreadListV2Row
         pane={sidebarSurface ? "sidebar" : "screen"}
         selected={scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey}
+        selectable={Platform.OS === "android" && !sidebarSurface}
         fullSwipeWidth={fullSwipeWidth}
         onNewThreadOnBranch={props.onNewThreadOnBranch}
         thread={thread}

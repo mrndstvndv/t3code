@@ -14,6 +14,7 @@ import { Pressable, View } from "react-native";
 
 import { AndroidAnchoredMenu } from "./AndroidAnchoredMenu.android";
 import { AndroidHeaderIconButton } from "./AndroidScreenHeader.android";
+import type { AppBarAction } from "./AppBar.types";
 import { AppText } from "./AppText";
 import { NativeAppBar } from "./NativeAppBar.android";
 import { useControlTheme } from "./useControlTheme";
@@ -42,6 +43,12 @@ export interface WorkspaceAppBarProps {
     readonly customized: boolean;
     readonly actions: MenuAction[];
     readonly onSelect: (id: string) => void;
+  };
+  /** Replaces search and filter with a close button and icon actions, as a selection bar does. */
+  readonly contextual?: {
+    readonly closeAccessibilityLabel: string;
+    readonly onClose: () => void;
+    readonly actions: ReadonlyArray<AppBarAction>;
   };
 }
 
@@ -129,7 +136,7 @@ export function WorkspaceAppBar(props: WorkspaceAppBarProps) {
  */
 function WorkspaceAppBarView(props: WorkspaceAppBarProps) {
   const gt = useGT();
-  const { search, filter } = props;
+  const { search, filter, contextual } = props;
   const searching = search?.active === true;
   const { colors } = useControlTheme();
   const tint = colors["--color-header-foreground"];
@@ -165,7 +172,34 @@ function WorkspaceAppBarView(props: WorkspaceAppBarProps) {
   ) : null;
   return (
     <View className="bg-header" style={{ paddingTop, paddingBottom }}>
-      {searching ? (
+      {contextual ? (
+        <View
+          className="flex-row items-center gap-1"
+          style={{ height, paddingHorizontal: ACTION_END_INSET }}
+        >
+          <AndroidHeaderIconButton
+            accessibilityLabel={contextual.closeAccessibilityLabel}
+            icon="xmark"
+            onPress={contextual.onClose}
+          />
+          <AppText
+            textRole="title"
+            numberOfLines={1}
+            className="flex-1 px-2 text-header-foreground"
+          >
+            {props.title}
+          </AppText>
+          {contextual.actions.map((action) => (
+            <AndroidHeaderIconButton
+              key={action.accessibilityLabel}
+              accessibilityLabel={action.accessibilityLabel}
+              icon={action.icon}
+              disabled={action.disabled}
+              onPress={action.onPress}
+            />
+          ))}
+        </View>
+      ) : searching ? (
         <View
           className="flex-row items-center gap-1"
           style={{ height, paddingHorizontal: ACTION_END_INSET }}

@@ -123,6 +123,15 @@ function AppBarView(props: AppBarProps & { readonly searchState?: SearchState })
       <WorkspaceAppBar
         title={props.title}
         titleContent={props.titleContent}
+        contextual={
+          props.onClose
+            ? {
+                closeAccessibilityLabel: props.closeAccessibilityLabel ?? gt("Close"),
+                onClose: props.onClose,
+                actions: actions ?? [],
+              }
+            : undefined
+        }
         search={
           search
             ? {

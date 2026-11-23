@@ -12,6 +12,11 @@ import { RowPressable } from "../../components/ui/RowPressable";
 import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { threadArrangementOpenAtom } from "../../state/thread-order";
+import {
+  threadSelectedAtom,
+  threadSelectionActiveAtom,
+  toggleThreadSelection,
+} from "../../state/thread-selection";
 import { startOpeningEnvironmentThread, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
@@ -37,6 +42,7 @@ import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useNavigation } from "@react-navigation/native";
 import { msg, T, useGT, useMessages } from "gt-react-native";
+import { useAtomValue } from "@effect/atom-react";
 import { memo, useCallback, useMemo, useState, type ComponentProps } from "react";
 import { Platform, Pressable, Text as RNText, useWindowDimensions, View } from "react-native";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -56,6 +62,7 @@ import { useNowAfter } from "../../lib/clock";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { copyThreadReference } from "../../lib/copyThreadReference";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useEnvironmentScope } from "../../state/session";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
@@ -760,6 +767,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly pane?: "screen" | "sidebar";
   readonly showTrailingDivider?: boolean;
   readonly selected?: boolean;
+  readonly selectable?: boolean;
   readonly fullSwipeWidth?: number;
   readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
   readonly onOpenThreadPullRequests: (
@@ -836,8 +844,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
 
   const selectThread = () => onSelectThread(thread);
   const preloadThread = () => {
-    startOpeningEnvironmentThread(thread.environmentId, thread.id);
+    if (!selectionActive) startOpeningEnvironmentThread(thread.environmentId, thread.id);
   };
+  const selectionKey = scopedThreadKey(thread.environmentId, thread.id);
+  const selectionActive = useAtomValue(threadSelectionActiveAtom) && props.selectable === true;
+  const checked = useAtomValue(threadSelectedAtom(selectionKey));
   const { providerDrivers, providerIconUrl } = useMemo(() => {
     const provider = props.providers?.find(
       (candidate) =>
@@ -867,7 +878,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
 
   const theme = useUniwindTheme();
   const sidebarPane = props.pane === "sidebar";
-  const selected = props.selected === true;
+  const selected = selectionActive ? checked : props.selected === true;
   const rowAppearance = getThreadListV2RowAppearance(theme, sidebarPane, selected);
 
   const rawStatus = resolveThreadListV2Status(thread);
@@ -1102,6 +1113,15 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     const nested = Platform.OS === "ios";
     const localized = (action: MenuAction): MenuAction => ({ ...action, title: m(action.title) });
     const direct: MenuAction[] = [
+      ...(props.selectable === true
+        ? [
+            {
+              id: "select",
+              title: gt("Select", { $context: "verb, enters thread multi-select mode" }),
+              image: "checkmark.circle",
+            },
+          ]
+        : []),
       ...(thread.branch
         ? [
             {
@@ -1198,6 +1218,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     canShareWithGuest,
     canUnsettle,
     pinMenuItems,
+    props.selectable,
     props.settlementSupported,
     reorderMenuItems,
     snoozePresetActions,
@@ -1211,6 +1232,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const handleMenuAction = useCallback(
     ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
       if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
+      if (nativeEvent.event === "select") toggleThreadSelection(selectionKey);
       if (nativeEvent.event === "settle") handleSettle();
       if (nativeEvent.event === "unsettle") handleUnsettle();
       if (nativeEvent.event === "unsnooze") handleUnsnooze();
@@ -1275,6 +1297,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       gt,
       m,
       onNewThreadOnBranch,
+      selectionKey,
       thread,
       navigation,
       handleArchive,
@@ -1359,6 +1382,18 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           }
         : null,
     [gt, handleMenuAction, snoozePresetActions, swipeActions.secondary, thread.title],
+  );
+  const selectSwipeAction = useMemo(
+    () =>
+      props.selectable === true
+        ? {
+            accessibilityLabel: gt("Select {title}", { title: thread.title }),
+            icon: "checkmark.circle" as const,
+            label: gt("Select", { $context: "verb, enters thread multi-select mode" }),
+            onPress: () => toggleThreadSelection(selectionKey),
+          }
+        : undefined,
+    [gt, props.selectable, selectionKey, thread.title],
   );
   const swipeAccessibilityHint = !canOperateThread
     ? gt("Opens the thread")
@@ -1644,7 +1679,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         accessibilityHint={swipeAccessibilityHint}
         accessibilityLabel={rowAccessibilityLabel}
         accessibilityRole="button"
-        accessibilityState={{ selected }}
+        accessibilityState={{ selected, ...(selectionActive ? { checked } : {}) }}
         accessibilityActions={rowAccessibilityActions}
         onAccessibilityAction={(event) => {
           if (event.nativeEvent.actionName === "openPullRequests") handleOpenPullRequests();
@@ -1653,7 +1688,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         onPressIn={preloadThread}
         onPress={() => {
           close();
-          selectThread();
+          if (selectionActive) toggleThreadSelection(selectionKey);
+          else selectThread();
         }}
         style={rowAppearance.cardStyle}
       >
@@ -1676,12 +1712,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         accessibilityHint={swipeAccessibilityHint}
         accessibilityLabel={rowAccessibilityLabel}
         accessibilityRole="button"
-        accessibilityState={{ selected }}
+        accessibilityState={{ selected, ...(selectionActive ? { checked } : {}) }}
         className={rowAppearance.className}
         onPressIn={preloadThread}
         onPress={() => {
           close();
-          selectThread();
+          if (selectionActive) toggleThreadSelection(selectionKey);
+          else selectThread();
         }}
         style={rowAppearance.style}
       >
@@ -1758,7 +1795,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       </RowPressable>
     );
 
-  if (!canOperateThread)
+  if (!canOperateThread || selectionActive)
     return <View style={rowAppearance.swipeContainerStyle}>{rowContent(() => {})}</View>;
 
   return (
@@ -1781,6 +1818,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         onSwipeableWillOpen={props.onSwipeableWillOpen}
         primaryAction={primaryAction}
         secondaryAction={secondaryAction}
+        tertiaryAction={selectSwipeAction}
         resetKey={`${thread.environmentId}:${thread.id}:${variant}:${snoozedRow}:${thread.settledAt}:${thread.unsettledAt}:${thread.snoozedUntil}:${thread.pinnedAt}`}
         simultaneousWith={props.simultaneousSwipeGesture}
         threadTitle={thread.title}

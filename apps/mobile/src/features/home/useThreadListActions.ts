@@ -234,6 +234,8 @@ export function useThreadListActions(): {
   readonly snoozeThread: (thread: EnvironmentThreadShell, snoozedUntil: string) => Promise<boolean>;
   readonly unsnoozeThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
   readonly unsettleThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
+  readonly settleThreads: (threads: ReadonlyArray<EnvironmentThreadShell>) => Promise<void>;
+  readonly unsettleThreads: (threads: ReadonlyArray<EnvironmentThreadShell>) => Promise<void>;
   readonly pinThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
   readonly unpinThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
   readonly setThreadAutoSettle: (
@@ -330,7 +332,10 @@ export function useThreadListActions(): {
         }
       },
     });
-  const settleThread = async (thread: EnvironmentThreadShell) => {
+  const settleThread = async (
+    thread: EnvironmentThreadShell,
+    options?: { readonly offerUndo?: boolean },
+  ) => {
     const key = scopedThreadKey(thread.environmentId, thread.id);
     const plan = ThreadUndo.planThreadUndo("settle", thread);
     let claim: ReturnType<typeof ThreadUndo.begin> | undefined;
@@ -340,7 +345,7 @@ export function useThreadListActions(): {
       claim = ThreadUndo.begin("settle", key);
     });
     if (claim) {
-      if (succeeded) offerUndo(thread, "Settled", claim, plan);
+      if (succeeded && options?.offerUndo !== false) offerUndo(thread, "Settled", claim, plan);
       else claim.finish();
     }
     return succeeded;
@@ -814,6 +819,14 @@ export function useThreadListActions(): {
     snoozeThread: (thread, snoozedUntil) => snoozeThread(liveThread(thread), snoozedUntil),
     unsnoozeThread: (thread) => unsnoozeThread(liveThread(thread)),
     unsettleThread: (thread) => unsettleThread(liveThread(thread)),
+    settleThreads: async (threads) => {
+      await Promise.all(
+        threads.map((thread) => settleThread(liveThread(thread), { offerUndo: false })),
+      );
+    },
+    unsettleThreads: async (threads) => {
+      await Promise.all(threads.map((thread) => unsettleThread(liveThread(thread))));
+    },
     pinThread: (thread) => pinThread(liveThread(thread)),
     unpinThread: (thread) => unpinThread(liveThread(thread)),
     setThreadAutoSettle: (thread, enabled) => setThreadAutoSettle(liveThread(thread), enabled),
