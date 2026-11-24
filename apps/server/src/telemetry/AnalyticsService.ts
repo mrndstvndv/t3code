@@ -71,7 +71,9 @@ const TelemetryEnvConfig = Config.all({
   posthogHost: Config.String("T3CODE_POSTHOG_HOST").pipe(
     Config.withDefault("https://ingest.t3.codes"),
   ),
-  enabled: Config.Boolean("T3CODE_TELEMETRY_ENABLED").pipe(Config.withDefault(true)),
+  // Fork: keep product analytics off by default unless explicitly opted in with
+  // T3CODE_TELEMETRY_ENABLED=true.
+  enabled: Config.Boolean("T3CODE_TELEMETRY_ENABLED").pipe(Config.option),
   flushBatchSize: Config.Number("T3CODE_TELEMETRY_FLUSH_BATCH_SIZE").pipe(Config.withDefault(20)),
   maxBufferedEvents: Config.Number("T3CODE_TELEMETRY_MAX_BUFFERED_EVENTS").pipe(
     Config.withDefault(1_000),
@@ -94,10 +96,12 @@ export class AnalyticsService extends Context.Service<
      * server read itself or a connecting client reported. Each owner is sent once
      * per server process, so reconnects and repeated reads are free.
      */
-    readonly recordOwners: (
-      owners: ReadonlyArray<TelemetryOwner>,
+    readonly recordOwners: <R = never>(
+      owners:
+        | ReadonlyArray<TelemetryOwner>
+        | Effect.Effect<ReadonlyArray<TelemetryOwner>, never, R>,
       observedBy: "server" | "client",
-    ) => Effect.Effect<void>;
+    ) => Effect.Effect<void, never, R>;
   }
 >()("t3/telemetry/AnalyticsService") {}
 
@@ -127,25 +131,35 @@ export const make = Effect.gen(function* () {
     ManagedPolicy.deniedBy(yield* ManagedPolicy.ManagedPolicy, "telemetry") === undefined;
   // A cached PATH does not establish consent from the current login shell.
   const telemetryEnabled = Effect.suspend(() => {
-    if (!telemetryConfig.enabled || !policyAllows) return Effect.succeed(false);
-    if (!awaitingShellConsent) return Effect.succeed(true);
-    if (hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1")
+    const startupDisabled =
+      Option.isSome(telemetryConfig.enabled) && !telemetryConfig.enabled.value;
+    if (startupDisabled || !policyAllows) return Effect.succeed(false);
+    if (!awaitingShellConsent) {
+      return Effect.succeed(Option.getOrElse(telemetryConfig.enabled, () => false));
+    }
+    if (hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1") {
       return Effect.succeed(false);
+    }
     const preference = hostEnvironment.T3CODE_TELEMETRY_ENABLED;
+    if (preference === undefined) {
+      return Effect.succeed(Option.getOrElse(telemetryConfig.enabled, () => false));
+    }
     return Config.Boolean("T3CODE_TELEMETRY_ENABLED").pipe(
-      Config.withDefault(true),
+      Config.withDefault(false),
       Effect.provideService(
         ConfigProvider.ConfigProvider,
-        ConfigProvider.fromEnv({
-          env: preference === undefined ? {} : { T3CODE_TELEMETRY_ENABLED: preference },
-        }),
+        ConfigProvider.fromEnv({ env: { T3CODE_TELEMETRY_ENABLED: preference } }),
       ),
       Effect.orElseSucceed(() => false),
     );
   });
   const httpClient = yield* HttpClient.HttpClient;
   const serverConfig = yield* ServerConfig.ServerConfig;
-  const { distinctId, installId } = yield* getTelemetryIdentity;
+  const identityServices = yield* Effect.context<Effect.Services<typeof getTelemetryIdentity>>();
+  // Resolve identity lazily so disabled builds never read provider auth files or write anonymous-id.
+  const resolveIdentity = yield* Effect.cached(
+    getTelemetryIdentity.pipe(Effect.provide(identityServices)),
+  );
   const crypto = yield* SecureRandom.SecureRandom;
   const bufferRef = yield* Ref.make<ReadonlyArray<BufferedAnalyticsEvent>>([]);
   const deliveryRef = yield* Ref.make<DeliveryState>({
@@ -199,7 +213,9 @@ export const make = Effect.gen(function* () {
   const sendBatch = Effect.fn("AnalyticsService.sendBatch")(function* (
     events: ReadonlyArray<BufferedAnalyticsEvent>,
   ) {
-    if (!(yield* telemetryEnabled) || !distinctId) return;
+    if (!(yield* telemetryEnabled)) return;
+    const { distinctId, installId } = yield* resolveIdentity;
+    if (!distinctId) return;
 
     const payload = {
       api_key: telemetryConfig.posthogKey,
@@ -311,7 +327,9 @@ export const make = Effect.gen(function* () {
 
   const record: AnalyticsService["Service"]["record"] = Effect.fn("AnalyticsService.record")(
     function* (event, properties) {
-      if (!(yield* telemetryEnabled) || !distinctId) return;
+      if (!(yield* telemetryEnabled)) return;
+      const { distinctId } = yield* resolveIdentity;
+      if (!distinctId) return;
 
       // Catch Node UUID defects too; best-effort telemetry drops events without UUIDs.
       const uuid = yield* Effect.exit(crypto.uuidV7());
@@ -329,9 +347,14 @@ export const make = Effect.gen(function* () {
 
   const recordOwners: AnalyticsService["Service"]["recordOwners"] = Effect.fn(
     "AnalyticsService.recordOwners",
-  )((owners, observedBy) =>
-    Effect.forEach(
-      owners,
+  )(function* <R = never>(
+    owners: ReadonlyArray<TelemetryOwner> | Effect.Effect<ReadonlyArray<TelemetryOwner>, never, R>,
+    observedBy: "server" | "client",
+  ) {
+    if (!(yield* telemetryEnabled)) return;
+    const resolvedOwners = Effect.isEffect(owners) ? yield* owners : owners;
+    yield* Effect.forEach(
+      resolvedOwners,
       ({ source, ownerId }) =>
         Ref.modify(recordedOwnersRef, (recorded) => {
           const key = `${source}:${ownerId}`;
@@ -347,8 +370,8 @@ export const make = Effect.gen(function* () {
           ),
         ),
       { discard: true },
-    ),
-  );
+    );
+  });
 
   yield* Effect.forever(Effect.sleep(FLUSH_INTERVAL_MS).pipe(Effect.andThen(flushWhenDue)), {
     disableYield: true,

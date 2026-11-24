@@ -7,6 +7,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -437,5 +438,62 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
 
       assert.deepEqual(capturedPaths, []);
     }),
+  );
+
+  it.effect(
+    "defaults off when T3CODE_TELEMETRY_ENABLED is unset without reading identity or owner sources",
+    () =>
+      Effect.gen(function* () {
+        const sentPaths: Array<string> = [];
+        let ownerLookupCalls = 0;
+        const layerServerConfig = ServerConfig.ServerConfig.layerTest(process.cwd(), {
+          prefix: "t3-telemetry-default-off-",
+        });
+        const client = HttpClient.make((request) => {
+          sentPaths.push(request.url);
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(request, new Response(null, { status: 204 })),
+          );
+        });
+        const layerRuntime = AnalyticsService.layer.pipe(
+          Layer.provideMerge(layerServerConfig),
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                T3CODE_POSTHOG_KEY: "phc_test_key",
+                T3CODE_POSTHOG_HOST: "http://localhost",
+              }),
+            ),
+          ),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.Platform, "darwin"),
+              Layer.succeed(HostProcess.Architecture, "arm64"),
+              Layer.succeed(HttpClient.HttpClient, client),
+              ManagedPolicy.layerTest(),
+            ),
+          ),
+        );
+
+        const anonymousIdExists = yield* Effect.gen(function* () {
+          const analytics = yield* AnalyticsService.AnalyticsService;
+          const config = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          yield* analytics.record("test.default-off");
+          yield* analytics.recordOwners(
+            Effect.sync(() => {
+              ownerLookupCalls += 1;
+              return [{ source: "connect" as const, ownerId: "a".repeat(64) }];
+            }),
+            "server",
+          );
+          yield* analytics.flush;
+          return yield* fs.exists(config.anonymousIdPath);
+        }).pipe(Effect.provide(layerRuntime));
+
+        assert.deepEqual(sentPaths, []);
+        assert.equal(ownerLookupCalls, 0);
+        assert.isFalse(anonymousIdExists);
+      }),
   );
 });
