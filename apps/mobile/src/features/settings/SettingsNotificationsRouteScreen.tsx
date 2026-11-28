@@ -61,6 +61,7 @@ import { hasCloudPublicConfig, resolveRelayClerkTokenOptions } from "../cloud/pu
 import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
 import { runtime } from "../../lib/runtime";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SettingsRow } from "./components/SettingsRow";
 import { SettingsSection } from "./components/SettingsSection";
@@ -190,6 +191,7 @@ function useNotificationsReady(): boolean {
 export function SettingsNotificationsRouteScreen() {
   const gt = useGT();
   if (!hasCloudPublicConfig()) {
+    if (Platform.OS === "android") return <LocalSettingsNotificationsRouteScreen />;
     return (
       <SettingsScreen title={gt("Notifications")}>
         <ScrollView
@@ -205,6 +207,134 @@ export function SettingsNotificationsRouteScreen() {
   }
 
   return <ConfiguredSettingsNotificationsRouteScreen />;
+}
+
+function LiveUpdateSettingsRow() {
+  const gt = useGT();
+  if (!supportsAndroidLiveUpdateSettings()) return null;
+  return (
+    <SettingsRow
+      icon="bolt.circle"
+      label={gt("Live Update Settings")}
+      onPress={() => {
+        void openAndroidLiveUpdateSettings().catch(() => {
+          Dialog.alert(
+            gt("Couldn't open Settings"),
+            gt(
+              "Open Android Settings, select {product}, then enable Live Updates in Notifications.",
+              { product: "T3 Code" },
+            ),
+          );
+        });
+      }}
+    />
+  );
+}
+
+/** Android builds without T3 Connect stream agent activity straight from saved servers. */
+function LocalSettingsNotificationsRouteScreen() {
+  const gt = useGT();
+  const insets = useSafeAreaInsets();
+  const notificationStatus = useAtomValue(notificationStatusAtom);
+  const setNotificationStatus = useAtomSet(notificationStatusAtom);
+  const preferencesResult = useAtomValue(mobilePreferencesAtom);
+  const savePreferences = useAtomCommand(saveMobilePreferences);
+  const notificationsEnabled = notificationStatus === "enabled";
+  const ongoingEnabled = AsyncResult.isSuccess(preferencesResult)
+    ? preferencesResult.value.liveActivitiesEnabled !== false
+    : true;
+
+  const requestPermission = async (): Promise<boolean> => {
+    const result = await settleAsyncResult(() =>
+      runtime.runPromiseExit(requestAgentNotificationPermission),
+    );
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        const error = squashAtomCommandFailure(result);
+        Dialog.alert(
+          gt("Notifications unavailable"),
+          error instanceof Error
+            ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
+            : gt("Could not request notification permission."),
+        );
+      }
+      return false;
+    }
+    if (result.value.type === "granted") {
+      setNotificationStatus("enabled");
+      return true;
+    }
+    setNotificationStatus("disabled");
+    if (result.value.type === "denied" && !result.value.canAskAgain) {
+      Dialog.alert(
+        gt("Notifications disabled"),
+        gt("Notifications were denied for this app. Open Settings to enable them."),
+        [
+          { text: gt("Cancel"), style: "cancel" },
+          { text: gt("Open Settings"), onPress: () => void Linking.openSettings() },
+        ],
+      );
+    }
+    return false;
+  };
+
+  const handleNotificationsChange = (enabled: boolean) => {
+    if (enabled) {
+      void requestPermission();
+      return;
+    }
+    Dialog.alert(
+      gt("Disable notifications"),
+      gt("Open system Settings to disable notifications for {product}.", { product: "T3 Code" }),
+      [
+        { text: gt("Cancel"), style: "cancel" },
+        { text: gt("Open Settings"), onPress: () => void Linking.openSettings() },
+      ],
+    );
+  };
+
+  const handleOngoingChange = async (enabled: boolean) => {
+    if (enabled && !notificationsEnabled && !(await requestPermission())) return;
+    void savePreferences({ liveActivitiesEnabled: enabled });
+  };
+
+  return (
+    <SettingsScreen title={gt("Notifications")}>
+      <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        showsVerticalScrollIndicator={false}
+        className="flex-1"
+        contentContainerClassName="gap-6 px-5 pt-4"
+        contentContainerStyle={{
+          paddingBottom: Math.max(insets.bottom, 18) + 18,
+        }}
+      >
+        <SettingsSection title={gt("Agent activity")}>
+          <SettingsSwitchRow
+            icon="bell.badge"
+            label={gt("Device Notifications")}
+            disabled={notificationStatus === "checking"}
+            value={notificationsEnabled}
+            onValueChange={handleNotificationsChange}
+          />
+          <SettingsSwitchRow
+            icon="bolt.circle"
+            label={
+              supportsAndroidLiveUpdateSettings()
+                ? gt("Agent Live Updates")
+                : gt("Ongoing Agent Activity")
+            }
+            disabled={
+              notificationStatus === "checking" || !AsyncResult.isSuccess(preferencesResult)
+            }
+            value={notificationsEnabled && ongoingEnabled}
+            onValueChange={(enabled) => void handleOngoingChange(enabled)}
+          />
+          <LiveUpdateSettingsRow />
+        </SettingsSection>
+      </ScrollView>
+    </SettingsScreen>
+  );
 }
 
 function ConfiguredSettingsNotificationsRouteScreen() {
@@ -609,23 +739,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
               onPress={() => void handleLiveActivitiesChange(false)}
             />
           ) : null}
-          {supportsAndroidLiveUpdateSettings() ? (
-            <SettingsRow
-              icon="bolt.circle"
-              label={gt("Live Update Settings")}
-              onPress={() => {
-                void openAndroidLiveUpdateSettings().catch(() => {
-                  Dialog.alert(
-                    gt("Couldn't open Settings"),
-                    gt(
-                      "Open Android Settings, select {product}, then enable Live Updates in Notifications.",
-                      { product: "T3 Code" },
-                    ),
-                  );
-                });
-              }}
-            />
-          ) : null}
+          <LiveUpdateSettingsRow />
         </SettingsSection>
       </ScrollView>
     </SettingsScreen>
