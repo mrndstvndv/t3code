@@ -13,7 +13,7 @@ export type ThreadContentPresentation =
       readonly detail: string;
     };
 
-// Shared so a re-render with the same state keeps the memoized feed's props equal.
+// Shared so the thread screen's props keep their identity across renders.
 export const THREAD_CONTENT_READY: ThreadContentPresentation = { kind: "ready" };
 const THREAD_CONTENT_LOADING: ThreadContentPresentation = { kind: "loading" };
 

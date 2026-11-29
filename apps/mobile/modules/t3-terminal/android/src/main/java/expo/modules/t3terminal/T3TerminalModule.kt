@@ -37,6 +37,10 @@ class T3TerminalModule : Module() {
         view.fontSize = fontSize.toFloat()
       }
 
+      Prop("fontFamily") { view: TermuxGhosttyTerminalView, fontFamily: String ->
+        view.fontFamily = fontFamily
+      }
+
       Prop("focusRequest") { view: TermuxGhosttyTerminalView, focusRequest: Double ->
         view.focusRequest = focusRequest
       }

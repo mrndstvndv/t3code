@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Handler
@@ -16,6 +17,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
+import com.facebook.react.common.assets.ReactFontManager
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import com.termux.terminal.TerminalSessionIO
@@ -60,6 +62,7 @@ class TermuxGhosttyTerminalView(context: Context, appContext: AppContext) : Expo
 
   private val container = FrameLayout(context)
   private val terminalView = TerminalComposeView(context)
+  private var typeface: Typeface = terminalTypeface("monospace")
   private val fontSizePill = TextView(context)
   private val mainHandler = Handler(Looper.getMainLooper())
   private var needsLayoutOnAttach = false
@@ -138,6 +141,16 @@ class TermuxGhosttyTerminalView(context: Context, appContext: AppContext) : Expo
     set(value) {
       field = value
       applyFontSize()
+    }
+
+  /** A React Native family name; `monospace` selects the system monospace font. */
+  var fontFamily: String = "monospace"
+    set(value) {
+      if (field == value) return
+      field = value
+      typeface = terminalTypeface(value)
+      terminalView.setTypeface(typeface)
+      onGeometryChanged()
     }
 
   var appearanceScheme: String = "dark"
@@ -304,8 +317,7 @@ class TermuxGhosttyTerminalView(context: Context, appContext: AppContext) : Expo
   }
 
   init {
-    TerminalTypefaces.ensureLoaded(context)
-    terminalView.setTypeface(TerminalTypefaces.regular)
+    terminalView.setTypeface(typeface)
     minFontPx = (MIN_TERMINAL_FONT_SIZE_SP * scaledDensity).roundToInt().coerceAtLeast(1)
     maxFontPx = (MAX_TERMINAL_FONT_SIZE_SP * scaledDensity).roundToInt().coerceAtLeast(minFontPx)
     terminalView.setFontSizeBounds(minFontPx, maxFontPx)
@@ -478,6 +490,9 @@ class TermuxGhosttyTerminalView(context: Context, appContext: AppContext) : Expo
     }
   }
 
+  private fun terminalTypeface(family: String): Typeface =
+    ReactFontManager.getInstance().getTypeface(family, Typeface.NORMAL, context.assets)
+
   private fun applyFontSize() {
     if (pinchedFontSizeSp == fontSize) {
       // The pinch already applied this size; converting it back to pixels could nudge it.
@@ -499,7 +514,7 @@ class TermuxGhosttyTerminalView(context: Context, appContext: AppContext) : Expo
   private fun currentMetrics(widthPx: Int, heightPx: Int): TerminalMetrics =
     TerminalMetrics.from(
       fontSizePx = terminalView.getFontSize().toFloat(),
-      typeface = TerminalTypefaces.regular,
+      typeface = typeface,
       viewportWidthPx = widthPx,
       viewportHeightPx = heightPx,
     )

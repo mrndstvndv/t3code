@@ -64,6 +64,7 @@ android {
 
 dependencies {
   implementation project(':expo-modules-core')
+  implementation 'com.facebook.react:react-android'
   implementation 'com.termux:terminal-emulator:0.118.0'
   implementation 'com.termux:terminal-compose-view:0.1.0'
   implementation 'com.termux:terminal-compose-session:0.1.0'
