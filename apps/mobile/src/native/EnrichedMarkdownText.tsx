@@ -1,12 +1,13 @@
 import { decodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import {
-  collectComposerContextReferences,
-  formatComposerContextHref,
-  formatComposerContextReference,
-} from "@t3tools/shared/composerContextReferences";
-import { renderEnrichedNativeMarkdown } from "../lib/markdownDocument";
-import { markdownLinkUrls } from "../lib/markdownLinks";
-import { useGT, useLocale } from "gt-react-native";
+  markdownForNativeRendering,
+  markdownWithFileEmbeds,
+  markdownForNativeParsing,
+  markdownWithInlineFileLinks,
+  markdownWithTableBreaks,
+  markdownWithTextDirection,
+} from "../lib/markdownDocument";
+import { useGT } from "gt-react-native";
 import { isValidElement, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { Platform, Share, StyleSheet, useWindowDimensions, View } from "react-native";
 import {
@@ -16,6 +17,7 @@ import {
   type MarkdownImageBlock,
   type MarkdownLinkOccurrence,
   type MarkdownStyle,
+  type SelectionCopyEvent,
   type TextSelectionMenuConfig,
 } from "react-native-enriched-markdown";
 import { codeFenceRenderer } from "./codeBlockMarkdown";
@@ -25,9 +27,12 @@ import type { SelectableMarkdownTextProps } from "./SelectableMarkdownText.types
 
 import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
 import { Menu } from "../components/ui/Menu";
-import { EMPTY_LINK_VARIANTS, useEnrichedLinkVariants } from "./useEnrichedLinkVariants";
+import { useEnrichedLinkVariants } from "./useEnrichedLinkVariants";
 import { useRetryingImageSource } from "./useRetryingImageSource";
 import * as Dialog from "../components/ui/Dialog";
+import { attachComposerContextClipboard } from "../lib/composerContextClipboard";
+import { notifyClipboardWriteStart } from "../lib/clipboardWriteObserver";
+import { writeCopiedSelectionComposerContext } from "./selectionCopyComposerContext";
 import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
 import type { HighlightScheme } from "../lib/highlights";
 import {
@@ -174,127 +179,6 @@ function enrichedStyle(
   };
 }
 
-interface MarkdownLocaleConfig {
-  readonly accessibilityLabels: AccessibilityLabels;
-  readonly selectionMenuConfig: TextSelectionMenuConfig;
-  readonly citeLabel: string;
-}
-
-const markdownLocaleConfigCache = new Map<string, MarkdownLocaleConfig>();
-
-function getMarkdownLocaleConfig(
-  locale: string,
-  gt: ReturnType<typeof useGT>,
-): MarkdownLocaleConfig {
-  const cached = markdownLocaleConfigCache.get(locale);
-  if (cached) return cached;
-  const created: MarkdownLocaleConfig = {
-    accessibilityLabels: {
-      list: {
-        bulletPoint: gt("Bullet point"),
-        nestedBulletPoint: gt("Nested bullet point"),
-        orderedItem: gt("List item {n}", { n: "{n}" }),
-        nestedOrderedItem: gt("Nested list item {n}", { n: "{n}" }),
-      },
-      blockquote: { quote: gt("Blockquote"), nestedQuote: gt("Nested blockquote") },
-      table: { row: gt("Row {n}: {content}", { n: "{n}", content: "{content}" }) },
-      math: { equation: gt("Math: {speech}", { speech: "{speech}" }) },
-      codeBlock: { wrap: gt("Wrap lines"), unwrap: gt("Disable line wrap") },
-      rotor: {
-        headings: gt("Headings", { $context: "screen reader rotor category" }),
-        links: gt("Links", { $context: "screen reader rotor category" }),
-        images: gt("Images", { $context: "screen reader rotor category" }),
-      },
-    },
-    selectionMenuConfig: {
-      copy: { label: gt("Copy", { $context: "verb" }) },
-      copyAsMarkdown: { label: gt("Copy as Markdown") },
-      copyImageUrl: {
-        label: gt("Copy Image URL"),
-        pluralLabels: { other: gt("Copy {count} Image URLs", { count: "{count}" }) },
-      },
-    },
-    citeLabel: gt("Cite", { $context: "verb, quote selected text" }),
-  };
-  markdownLocaleConfigCache.set(locale, created);
-  return created;
-}
-
-const markdownBaseStyleCache = new WeakMap<
-  SelectableMarkdownTextProps["textStyle"],
-  Map<string, MarkdownStyle>
->();
-const markdownEmptyVariantStyleCache = new WeakMap<MarkdownStyle, MarkdownStyle>();
-
-function getBaseMarkdownStyle(
-  textStyle: SelectableMarkdownTextProps["textStyle"],
-  dark: boolean,
-  fontScale: number,
-  textAlign: SelectableMarkdownTextProps["textAlign"],
-): MarkdownStyle {
-  let byVariant = markdownBaseStyleCache.get(textStyle);
-  if (!byVariant) {
-    byVariant = new Map();
-    markdownBaseStyleCache.set(textStyle, byVariant);
-  }
-  const baseKey = `${dark}:${fontScale}`;
-  let base = byVariant.get(baseKey);
-  if (!base) {
-    base = enrichedStyle(textStyle, dark, fontScale);
-    byVariant.set(baseKey, base);
-  }
-  if (!textAlign) return base;
-  const alignedKey = `${baseKey}:${textAlign}`;
-  let aligned = byVariant.get(alignedKey);
-  if (!aligned) {
-    aligned = {
-      ...base,
-      paragraph: { ...base.paragraph, textAlign },
-    };
-    byVariant.set(alignedKey, aligned);
-  }
-  return aligned;
-}
-
-function getEmptyVariantMarkdownStyle(baseMarkdownStyle: MarkdownStyle): MarkdownStyle {
-  let cached = markdownEmptyVariantStyleCache.get(baseMarkdownStyle);
-  if (!cached) {
-    cached = { ...baseMarkdownStyle, linkVariants: EMPTY_LINK_VARIANTS };
-    markdownEmptyVariantStyleCache.set(baseMarkdownStyle, cached);
-  }
-  return cached;
-}
-
-const textLinkRegexBySkillsCache = new WeakMap<
-  NonNullable<SelectableMarkdownTextProps["skills"]>,
-  RegExp | null
->();
-const globalTextLinkRegexCache = new WeakMap<RegExp, RegExp>();
-
-function getTextLinkRegex(
-  skills: SelectableMarkdownTextProps["skills"],
-  models: SelectableMarkdownTextProps["models"],
-): RegExp | null {
-  if (!skills?.length && !models?.length) return null;
-  if (!models?.length && skills) {
-    const cached = textLinkRegexBySkillsCache.get(skills);
-    if (cached !== undefined) return cached;
-    const built = enrichedTextLinkRegex(skills, undefined);
-    textLinkRegexBySkillsCache.set(skills, built);
-    return built;
-  }
-  return enrichedTextLinkRegex(skills, models);
-}
-
-function getGlobalTextLinkRegex(regex: RegExp): RegExp {
-  let cached = globalTextLinkRegexCache.get(regex);
-  if (!cached) {
-    cached = new RegExp(regex.source, "gu");
-    globalTextLinkRegexCache.set(regex, cached);
-  }
-  return cached;
-}
-
 /**
  * Diagram and math fences, as web draws them, and code enriched-markdown cannot colour.
  * Diagrams and math stay native until the library reports them complete; fallback code keeps one block throughout.
@@ -326,6 +210,7 @@ function codeBlockElement(
         selectable
         selectionColor={textStyle.selectionColor}
         selectionHandleColor={textStyle.selectionHandleColor}
+        onSelectionCopy={notifyClipboardWriteStart}
         accessibilityLabels={accessibilityLabels}
         selectionMenuConfig={selectionMenuConfig}
       />
@@ -348,35 +233,73 @@ function codeBlockElement(
 }
 
 export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
-  const { renderImage, resolveImageSource, fileEmbedLabel, fileEmbedCacheKey } = props;
+  const { renderImage, resolveImageSource, fileEmbedLabel } = props;
   const gt = useGT();
-  const locale = useLocale();
   const { themeAppearance, mathRenderingEnabled } = useAppearancePreferences();
-  // The library fills in {n}, {content} and {speech} itself when VoiceOver or TalkBack speaks,
-  // and its built-in selection menu items default to English labels.
-  const { accessibilityLabels, selectionMenuConfig, citeLabel } = useMemo(
-    () => getMarkdownLocaleConfig(locale, gt),
-    [locale, gt],
+  const mathEnabled = mathRenderingEnabled && !props.userMessage;
+  // The library fills in {n}, {content} and {speech} itself when VoiceOver or TalkBack speaks.
+  const accessibilityLabels = useMemo<AccessibilityLabels>(
+    () => ({
+      list: {
+        bulletPoint: gt`Bullet point`,
+        nestedBulletPoint: gt`Nested bullet point`,
+        orderedItem: gt`List item ${{ n: "{n}" }}`,
+        nestedOrderedItem: gt`Nested list item ${{ n: "{n}" }}`,
+      },
+      blockquote: { quote: gt`Blockquote`, nestedQuote: gt`Nested blockquote` },
+      table: { row: gt`Row ${{ n: "{n}" }}: ${{ content: "{content}" }}` },
+      math: { equation: gt`Math: ${{ speech: "{speech}" }}` },
+      codeBlock: { wrap: gt`Wrap lines`, unwrap: gt`Disable line wrap` },
+      rotor: {
+        headings: gt({ context: "screen reader rotor category" })`Headings`,
+        links: gt({ context: "screen reader rotor category" })`Links`,
+        images: gt({ context: "screen reader rotor category" })`Images`,
+      },
+    }),
+    [gt],
   );
-  const { markdown, fileHrefs } = useMemo(
-    () =>
-      renderEnrichedNativeMarkdown(props.markdown, ENRICHED_INLINE_FILE_LINK_REGEX, {
-        fileEmbedLabel,
-        cacheScope: fileEmbedCacheKey,
-      }),
-    [props.markdown, fileEmbedLabel, fileEmbedCacheKey],
+  // The library's built-in selection menu items default to English labels.
+  const selectionMenuConfig = useMemo<TextSelectionMenuConfig>(
+    () => ({
+      copy: { label: gt({ context: "verb" })`Copy` },
+      copyAsMarkdown: { label: gt`Copy as Markdown` },
+      copyImageUrl: {
+        label: gt`Copy Image URL`,
+        pluralLabels: { other: gt`Copy ${{ count: "{count}" }} Image URLs` },
+      },
+    }),
+    [gt],
   );
-  // Seeded from the source so the first native layout already has link pills and icons;
-  // waiting for onLinksChange re-wraps every linked row after it was measured.
-  const [parsedLinkUrls, setParsedLinkUrls] = useState(() => markdownLinkUrls(markdown));
+  const { markdown, fileHrefs } = useMemo(() => {
+    if (!fileEmbedLabel) {
+      return {
+        markdown: markdownWithTextDirection(
+          markdownForNativeRendering(props.markdown, ENRICHED_INLINE_FILE_LINK_REGEX),
+        ),
+        fileHrefs: new Set<string>(),
+      };
+    }
+    const content = markdownWithInlineFileLinks(
+      markdownForNativeParsing(props.markdown),
+      ENRICHED_INLINE_FILE_LINK_REGEX,
+    );
+    const files = markdownWithFileEmbeds(content, fileEmbedLabel);
+    return {
+      ...files,
+      markdown: markdownWithTextDirection(markdownWithTableBreaks(files.markdown)),
+    };
+  }, [props.markdown, fileEmbedLabel]);
+  const [parsedLinkUrls, setParsedLinkUrls] = useState<ReadonlyArray<string>>([]);
   const onLinksChange = (links: MarkdownLinkOccurrence[]) => {
     const urls = [...new Set(links.map((link) => link.url))];
     setParsedLinkUrls((previous) =>
-      urls.every((url) => previous.includes(url)) ? previous : urls,
+      previous.length === urls.length && previous.every((url, index) => url === urls[index])
+        ? previous
+        : urls,
     );
   };
   const textLinkRegex = useMemo(
-    () => getTextLinkRegex(props.skills, props.models),
+    () => enrichedTextLinkRegex(props.skills, props.models),
     [props.skills, props.models],
   );
   // Recognized text links are added as the text is drawn, so
@@ -384,7 +307,7 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
   const textLinkKey = useMemo(
     () =>
       textLinkRegex
-        ? [...new Set(markdown.match(getGlobalTextLinkRegex(textLinkRegex)) ?? [])].join("\n")
+        ? [...new Set(markdown.match(new RegExp(textLinkRegex.source, "gu")) ?? [])].join("\n")
         : "",
     [markdown, textLinkRegex],
   );
@@ -412,8 +335,8 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
       ? {
           title: model.label,
           actions: [
-            { id: "enriched-copy-link", title: gt("Copy model reference") },
-            { id: "enriched-share-link", title: gt("Share model reference") },
+            { id: "enriched-copy-link", title: gt`Copy model reference` },
+            { id: "enriched-share-link", title: gt`Share model reference` },
           ],
         }
       : undefined;
@@ -432,9 +355,9 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
               fileContextMenu?.(url) ?? {
                 title: url,
                 actions: [
-                  { id: "enriched-open-link", title: gt("Open link") },
-                  { id: "enriched-copy-link", title: gt("Copy link") },
-                  { id: "enriched-share-link", title: gt("Share link") },
+                  { id: "enriched-open-link", title: gt`Open link` },
+                  { id: "enriched-copy-link", title: gt`Copy link` },
+                  { id: "enriched-share-link", title: gt`Share link` },
                 ],
               };
             return [
@@ -448,44 +371,34 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
           }),
         )
       : undefined;
-  const selectionClipboard = useMemo(() => {
-    const fragment = decodeComposerContextFragment(props.contextClipboardFragment);
-    if (!fragment) return undefined;
-    const references = collectComposerContextReferences(props.markdown);
-    const linkTextByUrl = Object.fromEntries(
-      references.flatMap((reference) => {
-        const record = fragment.records.find((entry) => entry.contextId === reference.contextId);
-        return record
-          ? [
-              [
-                formatComposerContextHref(reference.kind, reference.contextId),
-                formatComposerContextReference({ ...reference, label: record.label }),
-              ],
-            ]
-          : [];
-      }),
-    );
-    return {
-      linkTextByUrl,
-      htmlAttributes: {
-        "data-t3-context-fragment": encodeURIComponent(props.contextClipboardFragment!),
-      },
-      mimeTypes: { "app.t3.context-fragment": props.contextClipboardFragment! },
-    };
-  }, [props.contextClipboardFragment, props.markdown]);
-  const { fontScale } = useWindowDimensions();
-  const baseMarkdownStyle = useMemo(
-    () =>
-      getBaseMarkdownStyle(props.textStyle, themeAppearance === "dark", fontScale, props.textAlign),
-    [props.textStyle, props.textAlign, themeAppearance, fontScale],
+  const contextClipboardFragment = useMemo(
+    () => decodeComposerContextFragment(props.contextClipboardFragment),
+    [props.contextClipboardFragment],
   );
+  const onSelectionCopy = (event: SelectionCopyEvent) => {
+    notifyClipboardWriteStart();
+    if (contextClipboardFragment) {
+      writeCopiedSelectionComposerContext(
+        event,
+        contextClipboardFragment,
+        attachComposerContextClipboard,
+      );
+    }
+  };
+  const { fontScale } = useWindowDimensions();
+  const baseMarkdownStyle = useMemo(() => {
+    const style = enrichedStyle(props.textStyle, themeAppearance === "dark", fontScale);
+    return {
+      ...style,
+      paragraph: props.textAlign
+        ? { ...style.paragraph, textAlign: props.textAlign }
+        : style.paragraph,
+    };
+  }, [props.textStyle, props.textAlign, themeAppearance, fontScale]);
   // Link variants change as a message streams. The code renderer reads only the base style, so
   // it stays the same function and the library keeps its rendered blocks.
   const markdownStyle = useMemo(
-    () =>
-      linkVariants === EMPTY_LINK_VARIANTS
-        ? getEmptyVariantMarkdownStyle(baseMarkdownStyle)
-        : { ...baseMarkdownStyle, linkVariants },
+    () => ({ ...baseMarkdownStyle, linkVariants }),
     [baseMarkdownStyle, linkVariants],
   );
   const renderers = {
@@ -504,7 +417,7 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
         block,
         props.textStyle,
         baseMarkdownStyle,
-        mathRenderingEnabled,
+        mathEnabled,
         themeAppearance,
         accessibilityLabels,
         selectionMenuConfig,
@@ -519,8 +432,8 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
               props.fileContextMenu?.(url) ?? {
                 title: url,
                 actions: [
-                  { id: "enriched-open-link", title: gt("Open link") },
-                  { id: "enriched-copy-link", title: gt("Copy link") },
+                  { id: "enriched-open-link", title: gt`Open link` },
+                  { id: "enriched-copy-link", title: gt`Copy link` },
                 ],
               };
             setActiveMenu({ url, menu });
@@ -554,22 +467,43 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
           flavor="github"
           selectable
           contextMenuItems={
-            props.onCiteText
+            props.onCiteText || props.onReadFromSelection
               ? [
-                  {
-                    text: citeLabel,
-                    icon: "quote.bubble",
-                    onPress: ({ text }) => props.onCiteText?.(text),
-                  },
+                  ...(props.onCiteText
+                    ? [
+                        {
+                          text: gt({ context: "verb, quote selected text" })`Cite`,
+                          icon: "quote.bubble",
+                          onPress: ({ text }: { text: string }) => props.onCiteText?.(text),
+                        },
+                      ]
+                    : []),
+                  ...(props.onReadFromSelection
+                    ? [
+                        {
+                          text: gt`Read from here`,
+                          icon: "speaker.wave.2",
+                          onPress: ({
+                            text,
+                            selection,
+                          }: {
+                            text: string;
+                            selection: { start: number };
+                          }) => props.onReadFromSelection?.({ text, start: selection.start }),
+                        },
+                      ]
+                    : []),
                 ]
               : undefined
           }
-          selectionClipboard={selectionClipboard}
+          copyLinksAs={contextClipboardFragment ? "markdown" : undefined}
+          onCopyPress={notifyClipboardWriteStart}
+          onSelectionCopy={onSelectionCopy}
           selectionMenuConfig={selectionMenuConfig}
           selectionColor={props.textStyle.selectionColor}
           selectionHandleColor={props.textStyle.selectionHandleColor}
           md4cFlags={{
-            latexMath: mathRenderingEnabled,
+            latexMath: mathEnabled,
             hardSoftBreaks: props.preserveSoftBreaks ?? false,
             admonitions: true,
             preserveWindowsPaths: true,
@@ -585,6 +519,10 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
           linkContextMenuItems={linkContextMenuItems}
           linkPillContent={linkPillContent}
           accessibilityLabels={accessibilityLabels}
+          onTextPress={props.onTextPress}
+          highlights={props.highlights}
+          onRenderedTextChange={props.onRenderedTextChange}
+          onHighlightLayout={props.onHighlightLayout}
         />
       </View>
     );

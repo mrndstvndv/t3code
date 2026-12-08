@@ -134,11 +134,11 @@ export function FileMarkdownPreview(props: {
       (!props.captured && fileLink.kind === "file" && fileLink.line !== undefined)
     ) {
       const name =
-        preview?.source.name ?? (fileLink.kind === "file" ? fileLink.label : gt("Open file"));
+        preview?.source.name ?? (fileLink.kind === "file" ? fileLink.label : gt`Open file`);
       return (
         <Text
           accessibilityRole="link"
-          accessibilityLabel={gt("Open {name}", { name })}
+          accessibilityLabel={gt`Open ${{ name }}`}
           onPress={() => openMedia(image.href, true)}
           style={{ color: styles.nativeTextStyle.linkColor }}
         >
@@ -243,7 +243,6 @@ export function FileMarkdownPreview(props: {
   const renderMarkdown = (markdown: string) => (
     <SelectableMarkdownText
       markdown={markdown}
-      fileEmbedCacheKey={`${props.environmentId}\u0000${props.threadId ?? ""}\u0000${markdownDirectory ?? ""}\u0000${props.captured ? "1" : "0"}`}
       fileEmbedLabel={(href) =>
         markdownFileEmbedLabel(
           href,

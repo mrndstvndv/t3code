@@ -44,8 +44,9 @@ export function enrichedContextLinkCustomization(
   href: string,
   records?: ReadonlyArray<ComposerContextRecord>,
   resolve?: MessageResolver,
+  locale?: string,
 ) {
-  return chipCustomization(enrichedContextLinkPresentation(href, records, resolve));
+  return chipCustomization(enrichedContextLinkPresentation(href, records, resolve, locale));
 }
 
 export function enrichedThreadLinkCustomization(href: string) {
@@ -116,9 +117,6 @@ function presentation(
     : undefined;
 }
 
-export const EMPTY_LINK_VARIANTS: NonNullable<MarkdownStyle["linkVariants"]> = {};
-export const EMPTY_LINK_PILL_CONTENT: Record<string, LinkPillContent> = {};
-
 export function useEnrichedLinkVariants(
   urls: ReadonlyArray<string>,
   props: SelectableMarkdownTextProps,
@@ -127,9 +125,7 @@ export function useEnrichedLinkVariants(
   const { linkCustomization, skills, models, textStyle, fileEmbedLabel } = props;
   const theme = useUniwindTheme();
   const { fontFamilies } = useAppearancePreferences();
-  const hasUrls = urls.length > 0;
   const links = useMemo(() => {
-    if (!hasUrls) return null;
     const byUrl = new Map<string, MarkdownLinkCustomization>();
     for (const url of urls) {
       if (byUrl.has(url)) continue;
@@ -144,78 +140,70 @@ export function useEnrichedLinkVariants(
       if (value) byUrl.set(url, value);
     }
     return byUrl;
-  }, [hasUrls, urls, linkCustomization, skills, models, textStyle, fileHrefs, fileEmbedLabel]);
+  }, [urls, linkCustomization, skills, models, textStyle, fileHrefs, fileEmbedLabel]);
   const chipForegrounds = useMemo(
     () =>
-      links === null
-        ? null
-        : new Map(
-            [...links].map(([url, link]) => [
-              url,
-              link.chip
-                ? (contextChipAccent(link.chip.accent, theme, textStyle.color) ?? textStyle.color)
-                : undefined,
-            ]),
-          ),
+      new Map(
+        [...links].map(([url, link]) => [
+          url,
+          link.chip
+            ? (contextChipAccent(link.chip.accent, theme, textStyle.color) ?? textStyle.color)
+            : undefined,
+        ]),
+      ),
     [links, textStyle, theme],
   );
   const icons = useMemo(
     () =>
-      links === null || chipForegrounds === null
-        ? null
-        : new Map(
-            [...links].map(([url, link]) => [
-              url,
-              {
-                iconUri: link.icon ? Image.resolveAssetSource(link.icon)?.uri : undefined,
-                iconTintColor: link.chip?.tintsIcon ? chipForegrounds.get(url) : link.iconTintColor,
-              },
-            ]),
-          ),
+      new Map(
+        [...links].map(([url, link]) => [
+          url,
+          {
+            iconUri: link.icon ? Image.resolveAssetSource(link.icon)?.uri : undefined,
+            iconTintColor: link.chip?.tintsIcon ? chipForegrounds.get(url) : link.iconTintColor,
+          },
+        ]),
+      ),
     [chipForegrounds, links],
   );
   // A link that shows its own text wraps with its icon in front; a pill is one unbreakable box,
   // so only links that swap in a short label become pills.
   const linkVariants = useMemo<MarkdownStyle["linkVariants"]>(
     () =>
-      links === null || chipForegrounds === null || icons === null
-        ? EMPTY_LINK_VARIANTS
-        : Object.fromEntries(
-            [...links].map(([url, link]) => {
-              const chipForeground = chipForegrounds.get(url);
-              const icon = icons.get(url);
-              const inlineIconUri = link.label === undefined && icon?.iconUri;
-              return [
-                enrichedLinkVariantPattern(url),
-                {
-                  ...(inlineIconUri
-                    ? { inlineIcon: { iconUri: inlineIconUri, iconTintColor: icon.iconTintColor } }
-                    : {
-                        pill: {
-                          borderColor: "transparent",
-                          borderWidth: 0,
-                          borderRadius: 6,
-                          paddingHorizontal: 5,
-                          paddingVertical: 2,
-                        },
-                      }),
-                  fontFamily: chipForeground ? fontFamilies.medium : textStyle.fontFamily,
-                  color: chipForeground ?? link.color ?? textStyle.fileTextColor,
-                  underline: false,
-                  backgroundColor: "transparent",
-                },
-              ];
-            }),
-          ),
+      Object.fromEntries(
+        [...links].map(([url, link]) => {
+          const chipForeground = chipForegrounds.get(url);
+          const icon = icons.get(url);
+          const inlineIconUri = link.label === undefined && icon?.iconUri;
+          return [
+            enrichedLinkVariantPattern(url),
+            {
+              ...(inlineIconUri
+                ? { inlineIcon: { iconUri: inlineIconUri, iconTintColor: icon.iconTintColor } }
+                : {
+                    pill: {
+                      borderColor: "transparent",
+                      borderWidth: 0,
+                      borderRadius: 6,
+                      paddingHorizontal: 5,
+                      paddingVertical: 2,
+                    },
+                  }),
+              fontFamily: chipForeground ? fontFamilies.medium : textStyle.fontFamily,
+              color: chipForeground ?? link.color ?? textStyle.fileTextColor,
+              underline: false,
+              backgroundColor: "transparent",
+            },
+          ];
+        }),
+      ),
     [chipForegrounds, fontFamilies, icons, links, textStyle],
   );
   const linkPillContent = useMemo<Record<string, LinkPillContent>>(
     () =>
-      links === null || icons === null
-        ? EMPTY_LINK_PILL_CONTENT
-        : Object.fromEntries(
-            [...links].map(([url, link]) => [url, { label: link.label, ...icons.get(url) }]),
-          ),
+      Object.fromEntries(
+        [...links].map(([url, link]) => [url, { label: link.label, ...icons.get(url) }]),
+      ),
     [icons, links],
   );
   return { linkVariants, linkPillContent };

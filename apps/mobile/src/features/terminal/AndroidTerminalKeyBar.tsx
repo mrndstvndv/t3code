@@ -201,12 +201,12 @@ function ArrowJoystick(props: {
     <GestureDetector gesture={gesture}>
       <View
         accessible
-        accessibilityLabel={gt("Arrow keys")}
+        accessibilityLabel={gt`Arrow keys`}
         accessibilityActions={[
-          { name: "up", label: gt("Arrow up") },
-          { name: "down", label: gt("Arrow down") },
-          { name: "left", label: gt("Arrow left") },
-          { name: "right", label: gt("Arrow right") },
+          { name: "up", label: gt`Arrow up` },
+          { name: "down", label: gt`Arrow down` },
+          { name: "left", label: gt`Arrow left` },
+          { name: "right", label: gt`Arrow right` },
         ]}
         onAccessibilityAction={handleAccessibilityAction}
         style={{
@@ -314,13 +314,13 @@ export function AndroidTerminalKeyBar(props: {
         />
       </View>
       <ComposerToolbarButton
-        accessibilityLabel={gt("Paste", { $context: "verb" })}
+        accessibilityLabel={gt({ context: "verb" })`Paste`}
         icon={{ ios: "doc.on.clipboard", android: "content_paste" }}
         onPress={props.onPaste}
         showChevron={false}
       />
       <ComposerToolbarButton
-        accessibilityLabel={gt("Dismiss keyboard")}
+        accessibilityLabel={gt`Dismiss keyboard`}
         icon={{ ios: "keyboard.chevron.compact.down", android: "keyboard_hide" }}
         onPress={props.onDismissKeyboard}
         showChevron={false}

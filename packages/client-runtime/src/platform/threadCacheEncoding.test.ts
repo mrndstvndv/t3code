@@ -112,19 +112,36 @@ describe("cooperative thread cache encoding", () => {
     }),
   );
 
-  it.effect("round-trips the compact format across custom chunk sizes", () =>
+  it.effect("round-trips the compact format", () =>
     Effect.gen(function* () {
       const projection = projectionWith(40);
-      const defaultEncoded = yield* makeStoredThreadSnapshotEncoder({ format: "compact" })(
+      const encoded = yield* makeStoredThreadSnapshotEncoder({ format: "compact" })(
         stored(projection),
       );
-      const smallChunkEncoded = yield* makeStoredThreadSnapshotEncoder({
-        format: "compact",
-        rowsPerChunk: 8,
-      })(stored(projection));
-      expect(smallChunkEncoded).toEqual(defaultEncoded);
-      const decoded = yield* decodeStoredThreadSnapshot(Option.getOrThrow(smallChunkEncoded));
+      const decoded = yield* decodeStoredThreadSnapshot(Option.getOrThrow(encoded));
       expect(decoded.snapshot.projection).toEqual(projection);
+    }),
+  );
+
+  it.effect("writes versions that clients without deferred-turn folds discard", () =>
+    Effect.gen(function* () {
+      // Clients before deferred-turn folds read only 5 (full) and 6 (compact). They would open
+      // a `deferredTurn` anchor as a work-only fold and hide its replies.
+      const preDeferredTurnVersions = [5, 6];
+      const projection = projectionWith(8);
+      for (const format of ["full", "compact"] as const) {
+        const payload = Option.getOrThrow(
+          yield* makeStoredThreadSnapshotEncoder({ format })(stored(projection)),
+        );
+        const record = JSON.parse(payload) as { schemaVersion: number };
+        expect(preDeferredTurnVersions).not.toContain(record.schemaVersion);
+        // Their records hold no deferred-turn folds, so this client still reads them.
+        const legacy = JSON.stringify({
+          ...record,
+          schemaVersion: format === "full" ? 5 : 6,
+        });
+        expect((yield* decodeStoredThreadSnapshot(legacy)).snapshot.projection).toEqual(projection);
+      }
     }),
   );
 

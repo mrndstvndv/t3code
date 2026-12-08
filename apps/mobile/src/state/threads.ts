@@ -1,5 +1,5 @@
 import { createChildThreadApprovalsAtom } from "@t3tools/client-runtime/state/thread-requests";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import {
   createEnvironmentThreadDetailAtoms,
   createEnvironmentThreadShellAtoms,
@@ -16,7 +16,6 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
-import { beginCacheWritePause } from "../lib/cacheWriteGate";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { appAtomRegistry } from "./atom-registry";
 import {
@@ -40,6 +39,7 @@ export const threadEnvironment = createThreadEnvironmentAtoms(
   connectionAtomRuntime,
   threadFamilies.snapshotAtom,
   environmentShell.statusAtom,
+  environmentShell.commandHistoryAtom,
 );
 export const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime);
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
@@ -51,24 +51,75 @@ export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   snapshotAtom: threadEnvironment.snapshotAtom,
   hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
 });
+/** Counts the app's returns from the background; `App.tsx` adds them. */
+export const foregroundReturnsAtom = Atom.make(0).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile-foreground-returns"),
+);
+/**
+ * `flag` is true from the first mount of `mount` until its last unmount. The registry drops an
+ * unmounted atom one task later, so a view that hands over to another in one commit keeps it true.
+ */
+function mountedFlag(label: string) {
+  const flag = Atom.make(false).pipe(Atom.keepAlive, Atom.withLabel(label));
+  const mount = Atom.make((get) => {
+    const { registry } = get;
+    registry.set(flag, true);
+    // `get` is closed before finalizers run, so it cannot clear the flag.
+    get.addFinalizer(() => registry.set(flag, false));
+    return null;
+  }).pipe(Atom.withLabel(`${label}-mount`));
+  return { flag, mount };
+}
+const threadListOnScreen = mountedFlag("mobile-thread-list-on-screen");
+const liveThreadRowView = mountedFlag("mobile-live-thread-row-view");
+const noViewAtom = Atom.make(null).pipe(Atom.keepAlive, Atom.withLabel("mobile-no-view"));
 const steadyShells = createSteadyShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   snapshotAtom: threadEnvironment.snapshotAtom,
   shellStateAtom: environmentShell.stateValueAtom,
   rowActionsAtom: threadEnvironment.rowActionsAtom,
   connectionStateAtom: environmentCatalog.stateAtom,
+  serverConfigValueAtom: serverEnvironment.configValueAtom,
+  foregroundAtom: foregroundReturnsAtom,
+  onScreenAtom: Atom.make((get) => get(threadListOnScreen.flag) && !get(liveThreadRowView.flag)),
 });
 /**
- * The threads that lists arrange. Rows wait while their environment synchronizes, so a list
- * changes once when environments connect, not once per environment.
+ * True while lists show older rows than the client holds. After the app returns or an
+ * environment reconnects, rows wait so that a list changes in one update, and once more for
+ * environments that miss it, not once per environment. Requests and removals do not wait.
  */
 export const steadyShellsHoldingAtom = steadyShells.holdingAtom;
-export const steadyNavigationThreadShellsAtom = createEnvironmentThreadShellAtoms({
+
+/** Shows every environment's latest rows now, for an action that plans from the list. */
+export function showLatestThreadRows() {
+  appAtomRegistry.update(steadyShells.latestRequestsAtom, (count) => count + 1);
+}
+
+/**
+ * Marks a thread list on screen. While none is, rows show as they come, so a list the user
+ * returns to shows the latest rows.
+ */
+export function useThreadListOnScreen(visible: boolean) {
+  useAtomMount(visible ? threadListOnScreen.mount : noViewAtom);
+}
+
+/**
+ * For a view that plans from the server's rows (Arrange): while it is mounted, rows show as they
+ * come, as with no list on screen. A replay still waits until its environment is live.
+ */
+export function useLiveThreadRows() {
+  useAtomMount(liveThreadRowView.mount);
+}
+const steadyNavigationShells = createEnvironmentThreadShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   connectionPhaseAtom: environmentPresentations.connectionPhaseAtom,
   snapshotAtom: steadyShells.snapshotAtom,
   hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
-}).navigationThreadShellsAtom;
+});
+export const steadyNavigationThreadShellsAtom = steadyNavigationShells.navigationThreadShellsAtom;
+/** Search lists read the live rows, so a match that arrives while searching shows. */
+export const searchThreadShellsAtom = environmentThreadShells.liveNavigationThreadShellsAtom;
 export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
   childThreadInputsAtom: environmentThreadShells.childThreadInputsAtom,
   pendingRequestsAtom: environmentThreadDetails.pendingRequestsAtom,
@@ -76,21 +127,12 @@ export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
 
 // Long enough for the opened screen to subscribe; its subscription keeps the thread after this.
 const OPENING_THREAD_HOLD_MS = 3_000;
-const OPENING_CACHE_PAUSE_MS = 600;
-let releasePreloadCacheWritePause: (() => void) | null = null;
-
-export function releaseOpeningCacheWritePause() {
-  releasePreloadCacheWritePause?.();
-  releasePreloadCacheWritePause = null;
-}
 
 /**
  * Starts loading a thread being opened before its screen renders and subscribes, which
  * otherwise waits for navigation to commit.
  */
 export function startOpeningEnvironmentThread(environmentId: EnvironmentId, threadId: ThreadId) {
-  releasePreloadCacheWritePause?.();
-  releasePreloadCacheWritePause = beginCacheWritePause(OPENING_CACHE_PAUSE_MS);
   // A thread whose creation is still queued would load as not found and stay deleted;
   // the opened screen loads it once creation is delivered.
   const { detailRef } = selectThreadCreationDetail({

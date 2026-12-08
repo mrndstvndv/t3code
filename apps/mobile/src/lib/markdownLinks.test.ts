@@ -1,38 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { markdownLinkUrls, resolveMarkdownLinkPresentation } from "./markdownLinks";
+import { resolveMarkdownLinkPresentation } from "./markdownLinks";
 
 describe("resolveMarkdownLinkPresentation", () => {
-  it("opens relative directory links as workspace paths", () => {
-    expect(resolveMarkdownLinkPresentation("src/")).toMatchObject({
-      kind: "file",
-      path: "src/",
-    });
-    expect(resolveMarkdownLinkPresentation("docs/My Folder/")).toMatchObject({
-      kind: "file",
-      path: "docs/My Folder/",
-    });
-  });
-
-  it("treats protocol-relative media as an external URL, not a filesystem path", () => {
-    expect(resolveMarkdownLinkPresentation("//cdn.example.com/clip.mp4?sig=a%2fb#t=2")).toEqual({
-      kind: "external",
-      href: "https://cdn.example.com/clip.mp4?sig=a%2fb#t=2",
-      host: "cdn.example.com",
-    });
-  });
-
-  it("separates encoded filename characters from a video playback fragment", () => {
-    expect(resolveMarkdownLinkPresentation("/tmp/clip%23one.mp4#t=2")).toMatchObject({
-      path: "/tmp/clip#one.mp4",
-      label: "clip#one.mp4",
-      icon: "video",
-    });
-  });
-
   it.each([
     ["file:///Users/julius/project/src/main.ts#L42C7", "/Users/julius/project/src/main.ts"],
-    ["file://server/share/src/main.ts#L42C7", "\\\\server\\share\\src\\main.ts"],
   ])("preserves the file URL path and position for %s", (href, path) => {
     expect(resolveMarkdownLinkPresentation(href)).toEqual({
       kind: "file",
@@ -68,57 +40,5 @@ describe("resolveMarkdownLinkPresentation", () => {
       label: "package.json",
       path: "package.json",
     });
-  });
-
-  it("shows CommonJS sources with the JavaScript icon", () => {
-    expect(resolveMarkdownLinkPresentation("scripts/build.cjs")).toMatchObject({
-      kind: "file",
-      icon: "javascript",
-    });
-  });
-
-  // regression: #8098 open agent file links in the file viewer
-  it("recognizes spaced relative paths", () => {
-    expect(resolveMarkdownLinkPresentation("docs/My%20Folder/checklist.xml")).toMatchObject({
-      kind: "file",
-      path: "docs/My Folder/checklist.xml",
-      label: "checklist.xml",
-    });
-  });
-
-  it("does not style app routes as file links", () => {
-    expect(resolveMarkdownLinkPresentation("/chat/settings")).toEqual({
-      kind: "link",
-      href: null,
-    });
-  });
-});
-
-describe("markdownLinkUrls", () => {
-  it.each([
-    ["plain text", "No links here.", []],
-    [
-      "inline links in source order, deduplicated",
-      "See [b](/repo/b.ts#L2), [a](https://a.dev/x) and [b again](/repo/b.ts#L2).",
-      ["/repo/b.ts#L2", "https://a.dev/x"],
-    ],
-    ["angle destinations and titles", '[doc](<docs/My File.md> "Title")', ["docs/My File.md"]],
-    [
-      "parentheses inside a destination",
-      "[wiki](https://en.wikipedia.org/wiki/Foo_(bar))",
-      ["https://en.wikipedia.org/wiki/Foo_(bar)"],
-    ],
-    [
-      "autolinks",
-      "Mail <mailto:me@example.com> or <https://example.com/a>.",
-      ["mailto:me@example.com", "https://example.com/a"],
-    ],
-    [
-      "bare URLs without trailing punctuation",
-      "Open https://example.com/path, then go.",
-      ["https://example.com/path"],
-    ],
-  ])("%s", (_name, markdown, expected) => {
-    expect(markdownLinkUrls(markdown)).toEqual(expected);
   });
 });

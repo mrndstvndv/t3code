@@ -201,15 +201,9 @@ export function useThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
   return useAtomValue(environmentThreadShells.threadShellsAtom);
 }
 
-const EMPTY_VISIBLE_THREAD_SHELLS_ATOM = Atom.make<ReadonlyArray<EnvironmentThreadShell>>([]).pipe(
-  Atom.withLabel("mobile-visible-thread-shells:empty"),
-);
-
 /** Thread shells minus those the tag filter hides, for lists that show threads to the user. */
-export function useVisibleThreadShells(enabled = true): ReadonlyArray<EnvironmentThreadShell> {
-  return useAtomValue(
-    enabled ? environmentThreadShells.visibleThreadShellsAtom : EMPTY_VISIBLE_THREAD_SHELLS_ATOM,
-  );
+export function useVisibleThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
+  return useAtomValue(environmentThreadShells.visibleThreadShellsAtom);
 }
 
 /** Tasks linked environments run for a listed thread, by thread key; lists show them under it. */
@@ -270,9 +264,9 @@ export function useLiveThreadLinkLabels(
       // A thread only the message's environment can reach keeps its written name.
       const machine = linked.get(ref.environmentId);
       if (machine !== undefined) {
-        return label?.trim() || gt("Thread on {label}", { label: machine });
+        return label?.trim() || gt`Thread on ${{ label: machine }}`;
       }
-      return title && resolve(msg("Thread", { $context: "fallback title of a linked thread" }));
+      return title && resolve(msg({ context: "fallback title of a linked thread" })`Thread`);
     },
     resolve,
   );

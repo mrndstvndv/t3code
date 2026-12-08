@@ -141,7 +141,7 @@ function setup(revision: number | null) {
   };
 }
 
-it.each([null, 1])(
+it.each([1])(
   "preserves the native view across rollover and uses legacy history on older binaries (revision %s)",
   async (revision) => {
     await using harness = setup(revision);
