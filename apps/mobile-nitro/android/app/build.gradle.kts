@@ -36,6 +36,13 @@ android {
   }
 }
 
+// Fork: release builds install beside the official app.
+androidComponents {
+  onVariants(selector().withBuildType("release")) { variant ->
+    variant.applicationId.set("com.mrndstvndv.nitrotrial")
+  }
+}
+
 dependencies {
   val runtime = project(":runtime")
   implementation(runtime)
