@@ -9,7 +9,11 @@ import { onAppStateChange } from "../../platform/deviceSignals.ts";
 import { t3Platform } from "../../platform/native.ts";
 import { cloudAccountAtom, cloudAccountLoadedAtom } from "../../state/cloud.ts";
 import { environmentCatalog } from "../../state/environments.ts";
-import { preferencesAtom, preferencesLoadedAtom } from "../../state/preferences.ts";
+import {
+  preferencesAtom,
+  preferencesLoadedAtom,
+  savePreferences,
+} from "../../state/preferences.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { showAlert } from "../../ui/uikit.ts";
@@ -48,6 +52,135 @@ function isAndroidLiveUpdateSettingsSupported(): boolean {
 
 /** Settings → Notifications: Device Notifications and iOS Live Activities / Android Live Updates. */
 export function NotificationsScreen() {
+  const account = useAtomValue(cloudAccountAtom);
+  const accountLoaded = useAtomValue(cloudAccountLoadedAtom);
+  // Fork: signed out on Android, saved environments stream agent activity without T3 Connect.
+  if (Platform.OS === "android" && accountLoaded && account === null) {
+    return <LocalNotificationsScreen />;
+  }
+  return <ConnectNotificationsScreen />;
+}
+
+function useNotificationPermission() {
+  const [permission, setPermission] = useState<NotificationPermission | "checking">("checking");
+  useEffect(() => {
+    let current = true;
+    const read = () =>
+      void readNotificationPermission().then((next) => {
+        if (current) setPermission(next);
+      });
+    read();
+    const stop = onAppStateChange((state) => {
+      if (state === "active") read();
+    });
+    return () => {
+      current = false;
+      stop();
+    };
+  }, []);
+  return [permission, setPermission] as const;
+}
+
+function LiveUpdateSettingsRow() {
+  const m = useMessages();
+  if (!isAndroidLiveUpdateSettingsSupported()) return null;
+  return (
+    <ActionRow
+      icon="bolt.circle"
+      title={m(msg("Live Update Settings"))}
+      onPress={() => {
+        if (!t3Platform().openAndroidLiveUpdateSettings()) {
+          void showAlert(
+            mNow(msg("Couldn't open Settings")),
+            mNow(
+              msg`Open Android Settings, select ${{ product: "T3 Code" }}, then enable Live Updates in Notifications.`,
+            ),
+          );
+        }
+      }}
+    />
+  );
+}
+
+function LocalNotificationsScreen() {
+  const m = useMessages();
+  const preferences = useAtomValue(preferencesAtom);
+  const preferencesLoaded = useAtomValue(preferencesLoadedAtom);
+  const [permission, setPermission] = useNotificationPermission();
+  const [requesting, setRequesting] = useState(false);
+  const granted = permission === "granted";
+
+  const requestPermission = async (): Promise<boolean> => {
+    if (permission === "denied") {
+      await alertOpenSettings(
+        mNow(msg("Notifications disabled")),
+        mNow(msg("Notifications were denied for this app. Open Settings to enable them.")),
+      );
+      return false;
+    }
+    setRequesting(true);
+    const next = await requestNotificationPermission().catch(() => null);
+    setRequesting(false);
+    if (next === null) {
+      void showAlert(
+        mNow(msg("Notifications unavailable")),
+        mNow(msg("Could not request notification permission.")),
+      );
+      return false;
+    }
+    setPermission(next);
+    return next === "granted";
+  };
+
+  const onNotificationsChange = (value: boolean) => {
+    if (value) {
+      void requestPermission();
+      return;
+    }
+    void alertOpenSettings(
+      mNow(msg("Disable notifications")),
+      mNow(msg`Open system Settings to disable notifications for ${{ product: "T3 Code" }}.`),
+    );
+  };
+
+  const onOngoingChange = async (enabled: boolean) => {
+    if (enabled && !granted && !(await requestPermission())) return;
+    void savePreferences({ liveActivitiesEnabled: enabled });
+  };
+
+  return (
+    <SettingsPage>
+      <GroupedSection title={m(msg("Agent activity"))}>
+        <ToggleRow
+          title={m(msg("Device Notifications"))}
+          value={permission === "checking" ? null : granted}
+          disabled={requesting}
+          onChange={onNotificationsChange}
+        />
+        <ToggleRow
+          title={
+            isAndroidLiveUpdateSettingsSupported()
+              ? m(msg("Agent Live Updates"))
+              : m(msg("Ongoing Agent Activity"))
+          }
+          description={m(
+            msg("Show running agents and pending approvals in an ongoing notification"),
+          )}
+          value={
+            permission === "checking" || !preferencesLoaded
+              ? null
+              : granted && preferences.liveActivitiesEnabled !== false
+          }
+          disabled={requesting}
+          onChange={(value) => void onOngoingChange(value)}
+        />
+        <LiveUpdateSettingsRow />
+      </GroupedSection>
+    </SettingsPage>
+  );
+}
+
+function ConnectNotificationsScreen() {
   const m = useMessages();
   const account = useAtomValue(cloudAccountAtom);
   const accountLoaded = useAtomValue(cloudAccountLoadedAtom);

@@ -534,6 +534,17 @@ class HybridT3Platform : HybridT3PlatformSpec() {
   override fun openAndroidLiveUpdateSettings(): Boolean =
     T3AgentNotifications.openLiveUpdateSettings(AndroidHost.context)
 
+  override fun setAndroidLocalAgentActivitySources(
+    sourcesJson: String,
+    scheme: String,
+    ongoingEnabled: Boolean,
+  ) {
+    T3LocalAgentActivityService.setSources(AndroidHost.context, sourcesJson, scheme, ongoingEnabled)
+  }
+
+  override fun takeAndroidRejectedLocalAgentActivitySources(): Array<String> =
+    T3LocalAgentActivityService.takeRejectedSources(AndroidHost.context).toTypedArray()
+
   override fun getIncomingSharePayloads(): Array<IncomingSharePayload> =
     T3AndroidIncomingShareStore.getPayloads(AndroidHost.context)
 

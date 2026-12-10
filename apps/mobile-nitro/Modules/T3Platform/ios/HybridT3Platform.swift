@@ -386,6 +386,10 @@ final class HybridT3Platform: HybridT3PlatformSpec {
 
   func openAndroidLiveUpdateSettings() throws -> Bool { false }
 
+  func setAndroidLocalAgentActivitySources(sourcesJson: String, scheme: String, ongoingEnabled: Bool) throws {}
+
+  func takeAndroidRejectedLocalAgentActivitySources() throws -> [String] { [] }
+
   func getIncomingSharePayloads() throws -> [IncomingSharePayload] {
     T3AppGroupStore.getIncomingSharePayloads()
   }

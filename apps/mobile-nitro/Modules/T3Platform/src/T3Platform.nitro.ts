@@ -260,6 +260,19 @@ export declare class T3Platform extends HybridObject {
   /** Opens Android 16+ Live Update / promoted notification settings; returns false when unsupported. */
   openAndroidLiveUpdateSettings(): boolean;
 
+  /**
+   * Streams agent activity straight from saved servers (JSON `[{ id, urls, token }]`) in an
+   * Android foreground service; an empty list stops it. iOS ignores this.
+   */
+  setAndroidLocalAgentActivitySources(
+    sourcesJson: string,
+    scheme: string,
+    ongoingEnabled: boolean,
+  ): void;
+
+  /** Source ids whose token a server refused since the last call; taking them clears the set. */
+  takeAndroidRejectedLocalAgentActivitySources(): string[];
+
   /** Returns pending payloads handed off by the iOS Share Extension or Android Share Intent. */
   getIncomingSharePayloads(): IncomingSharePayload[];
 
