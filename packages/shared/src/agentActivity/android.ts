@@ -7,6 +7,7 @@ import { compareSemverVersions, parseSemver } from "../semver.ts";
 import { hashTelemetryId } from "../telemetryId.ts";
 import {
   activityPhasePriority,
+  aggregateExpiresAt,
   statusForPhase,
   TERMINAL_AGENT_ACTIVITY_DISPLAY_TTL_MS,
 } from "./aggregate.ts";
@@ -60,7 +61,7 @@ export function androidActivityData(aggregate: RelayAgentActivityAggregateState 
       : failed
         ? "Agent work failed"
         : "Agent work completed";
-  const expiresAt = Math.max(0, ...rows.map(androidRowExpiresAt));
+  const expiresAt = aggregate ? aggregateExpiresAt(aggregate) : 0;
   return {
     active: String(activeCount > 0),
     activity_chip: activeCount > 0 ? (attentionCount > 0 ? "Review" : "Active") : "",
@@ -128,7 +129,7 @@ export function androidAlertForState(
 }
 
 export function androidAlertForAggregate(input: {
-  readonly previousAggregate: RelayAgentActivityAggregateState;
+  readonly previousAggregate: Pick<RelayAgentActivityAggregateState, "activities">;
   readonly nextAggregate: RelayAgentActivityAggregateState;
   readonly preferences: RelayAgentAwarenessPreferences;
   readonly nowMs: number;
