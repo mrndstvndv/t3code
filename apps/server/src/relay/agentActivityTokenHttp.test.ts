@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off - real HTTP boundary test.
+// oxlint-disable effecttsgo/global-fetch-in-effect -- real HTTP boundary test.
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { it as effectIt } from "@effect/vitest";
 import {
@@ -59,6 +59,7 @@ const withRoutes = <A, E>(
     ).pipe(
       Layer.provide(agentActivityTokenHttpApiLayer),
       Layer.provide(principal("caller", ...scopes)),
+      // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- issueSession is the seam this boundary test asserts on.
       Layer.provide(Layer.mock(EnvironmentAuth.EnvironmentAuth)({ issueSession })),
     );
     yield* Layer.build(HttpRouter.serve(routes, { disableLogger: true, disableListenLog: true }));
