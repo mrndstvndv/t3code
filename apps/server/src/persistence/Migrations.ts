@@ -152,7 +152,8 @@ import Migration0133 from "./Migrations/133_StripStoredToolOutputImageBytes.ts";
 import Migration0134 from "./Migrations/134_RefreshLinkLabelSearchText.ts";
 import Migration0135 from "./Migrations/135_ScheduledTaskGateScript.ts";
 import Migration0136 from "./Migrations/136_DropUnusedNodeAndTurnItemIndexes.ts";
-import Migration0137 from "./Migrations/137_AuthSessionIssuer.ts";
+import Migration0137 from "./Migrations/137_EffectClaimIndex.ts";
+import ensureAuthSessionIssuerColumns from "./Migrations/AuthSessionIssuerColumns.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -292,7 +293,7 @@ const migrationEntries = [
   [134, "RefreshLinkLabelSearchText", Migration0134],
   [135, "ScheduledTaskGateScript", Migration0135],
   [136, "DropUnusedNodeAndTurnItemIndexes", Migration0136],
-  [137, "AuthSessionIssuer", Migration0137],
+  [137, "EffectClaimIndex", Migration0137],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -312,9 +313,8 @@ export const BUILD_MIGRATION_HEAD = Math.max(...migrationManifest.map(([id]) => 
 type MigrationRow = { readonly id: number; readonly name: string };
 
 // Fork: earlier fork builds recorded AuthSessionIssuer under ids upstream later took. Those rows
-// are ignored and deleted so upstream's migrations run; the renumbered migration is idempotent.
-const isStaleForkMigration = ({ id, name }: MigrationRow) =>
-  name === "AuthSessionIssuer" && manifestNames.get(id) !== name;
+// are ignored and deleted so upstream's migrations run; its columns are ensured after migrating.
+const isStaleForkMigration = ({ name }: MigrationRow) => name === "AuthSessionIssuer";
 
 // A track switch is safe only when this build knows the recorded V2 history. Older
 // databases can have site-local migrations before V2, so those remain warnings.
@@ -413,7 +413,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
     const sql = yield* SqlClient.SqlClient;
     yield* sql`
       DELETE FROM effect_sql_migrations
-      WHERE name = 'AuthSessionIssuer' AND migration_id != 137
+      WHERE name = 'AuthSessionIssuer'
     `;
   }
   const pending = migrationEntries.filter(
@@ -443,6 +443,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   }).pipe(
     Effect.ensuring(Option.isSome(progress) ? Ref.set(progress.value.current, null) : Effect.void),
   );
+  if (toMigrationInclusive === undefined) yield* ensureAuthSessionIssuerColumns;
   const migrations = executedMigrations.map(([id, name]) => `${id}_${name}`);
   yield* migrations.length === 0
     ? Effect.logDebug("Database schema is current")

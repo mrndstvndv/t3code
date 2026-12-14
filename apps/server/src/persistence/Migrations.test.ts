@@ -136,6 +136,7 @@ describe("runMigrations", () => {
     [106, 105],
     [121, 120],
     [134, 133],
+    [137, 136],
   ] as const)(
     "upgrades a fork database that recorded AuthSessionIssuer as %s",
     ([recordedId, priorId]) =>
