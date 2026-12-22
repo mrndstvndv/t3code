@@ -16,7 +16,6 @@ const mocks = vi.hoisted(() => ({
   mounts: vi.fn(),
   unmounts: vi.fn(),
   write: vi.fn(async (_data: string, _reset: boolean) => {}),
-  paste: (_text: string) => {},
   fontSizeChange: (_fontSize: number) => {},
 }));
 
@@ -24,7 +23,6 @@ function RawView({
   ref: nativeRef,
   initialBuffer,
   onResize,
-  onPaste,
   onFontSizeChange,
 }: NativeTerminalSurfaceProps) {
   useLayoutEffect(() => {
@@ -36,13 +34,6 @@ function RawView({
       mocks.fontSizeChange = () => {};
     };
   }, [onFontSizeChange]);
-  useLayoutEffect(() => {
-    mocks.paste = (text) =>
-      onPaste?.({ nativeEvent: { text } } as NativeSyntheticEvent<{ text: string }>);
-    return () => {
-      mocks.paste = () => {};
-    };
-  }, [onPaste]);
   useImperativeHandle(nativeRef, () => ({ writeOutput: mocks.write }));
   useLayoutEffect(() => {
     mocks.mounts();
@@ -87,8 +78,6 @@ function setup(revision: number | null) {
   mocks.write.mockResolvedValue(undefined);
   mocks.mounts.mockClear();
   mocks.unmounts.mockClear();
-  mocks.paste = () => {};
-  mocks.fontSizeChange = () => {};
   const document = { nodeType: 9, addEventListener() {}, removeEventListener() {} };
   const container = {
     nodeType: 1,
@@ -107,12 +96,7 @@ function setup(revision: number | null) {
     async render(
       state: typeof EMPTY_TERMINAL_BUFFER_STATE,
       terminalKey = "environment:thread:term-1",
-      input: {
-        isRunning?: boolean;
-        readOnly?: boolean;
-        onPaste?: (text: string) => void;
-        onFontSizeChange?: (fontSize: number) => void;
-      } = {},
+      onFontSizeChange?: (fontSize: number) => void,
     ) {
       await act(async () => {
         root.render(
@@ -129,7 +113,7 @@ function setup(revision: number | null) {
             isRunning
             onInput={() => {}}
             onResize={() => {}}
-            {...input}
+            onFontSizeChange={onFontSizeChange}
           />,
         );
       });
@@ -141,7 +125,7 @@ function setup(revision: number | null) {
   };
 }
 
-it.each([1])(
+it.each([null, 1])(
   "preserves the native view across rollover and uses legacy history on older binaries (revision %s)",
   async (revision) => {
     await using harness = setup(revision);
@@ -203,25 +187,12 @@ it.each([1])(
   },
 );
 
-it("forwards a native paste only while the terminal is writable and running", async () => {
-  await using harness = setup(1);
-  const pasted: string[] = [];
-  const onPaste = (text: string) => pasted.push(text);
-  await harness.render(EMPTY_TERMINAL_BUFFER_STATE, undefined, { onPaste });
-  mocks.paste("one\ntwo");
-  await harness.render(EMPTY_TERMINAL_BUFFER_STATE, undefined, { onPaste, readOnly: true });
-  mocks.paste("read-only");
-  await harness.render(EMPTY_TERMINAL_BUFFER_STATE, undefined, { onPaste, isRunning: false });
-  mocks.paste("exited");
-  expect(pasted).toEqual(["one\ntwo"]);
-});
-
 it("forwards the font size a native pinch settled on", async () => {
   await using harness = setup(1);
   const fontSizes: number[] = [];
-  await harness.render(EMPTY_TERMINAL_BUFFER_STATE, undefined, {
-    onFontSizeChange: (fontSize) => fontSizes.push(fontSize),
-  });
+  await harness.render(EMPTY_TERMINAL_BUFFER_STATE, undefined, (fontSize) =>
+    fontSizes.push(fontSize),
+  );
   mocks.fontSizeChange(12.5);
   expect(fontSizes).toEqual([12.5]);
 });
