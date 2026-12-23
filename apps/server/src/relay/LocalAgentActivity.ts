@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   RelayAgentActivityAggregateState,
   RelayAgentActivityState,
@@ -19,7 +19,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { HttpRouter, HttpServerRequest } from "effect/http";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import { authenticateMediaRequest } from "../auth/http.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";

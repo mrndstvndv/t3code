@@ -1,8 +1,8 @@
+import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationReadScope,
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentHttp";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

@@ -1,14 +1,13 @@
 // oxlint-disable effecttsgo/global-fetch-in-effect -- real HTTP boundary test.
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { it as effectIt } from "@effect/vitest";
+import { AuthOrchestrationReadScope, type AuthEnvironmentScope } from "@t3tools/contracts/auth";
+import { AuthSessionId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationReadScope,
-  AuthSessionId,
-  type AuthEnvironmentScope,
   EnvironmentAgentActivityHttpApi,
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthenticatedPrincipal,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentHttp";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

@@ -5,8 +5,8 @@ import {
   usableRoutes,
   type ConnectionRouteKind,
 } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { AppState, Platform } from "react-native";
 

@@ -6,9 +6,9 @@ import {
   usableRoutes,
   type ConnectionRouteKind,
 } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { Platform } from "nitro-ui-core";
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 
