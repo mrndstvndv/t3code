@@ -35,7 +35,18 @@ if [[ -z "$DMG" || ! -f "$DMG" ]]; then
   exit 1
 fi
 
-if pgrep -f "$APP/Contents/MacOS/" >/dev/null; then
+# Match the path literally (it contains parentheses). The server can outlive the window while it
+# closes its database, and copying userdata before then fails or saves a broken backup.
+app_running() {
+  ps -axo comm= | grep -F "$APP/Contents/" >/dev/null ||
+    lsof -t "$HOME/.t3/userdata/statev2.sqlite" >/dev/null 2>&1
+}
+
+for _ in {1..15}; do
+  app_running || break
+  sleep 1
+done
+if app_running; then
   echo "T3 Code (Nightly) is still running. Quit it with Cmd+Q, then run this again." >&2
   exit 1
 fi
