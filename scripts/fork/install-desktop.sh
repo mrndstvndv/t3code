@@ -73,6 +73,14 @@ To roll back (quit T3 Code first):
   rm -rf "$HOME/.t3/userdata" && cp -cR "$BACKUP_DIR/userdata" "$HOME/.t3/userdata"
 EOF
   echo "Backup saved: $BACKUP_DIR"
+
+  # Keep only the latest backup to avoid accumulating multi-GB snapshots.
+  for old_backup in "$HOME/.t3"/fork-backup-*; do
+    if [[ -d "$old_backup" && "$old_backup" != "$BACKUP_DIR" ]]; then
+      echo "Removing old backup: $old_backup"
+      rm -rf "$old_backup"
+    fi
+  done
 fi
 
 echo "Installing $(basename "$DMG") ..."
