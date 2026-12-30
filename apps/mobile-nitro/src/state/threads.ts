@@ -12,6 +12,9 @@ import {
   type EnvironmentProject,
 } from "@t3tools/client-runtime/state/shell";
 import { createChildThreadApprovalsAtom } from "@t3tools/client-runtime/state/thread-requests";
+import { appThreadOpens } from "@t3tools/client-runtime/state/thread-search";
+import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
+import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
 import {
   createEnvironmentThreadDetailAtoms,
   createEnvironmentThreadShellAtoms,
@@ -34,6 +37,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { restoreAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
@@ -500,21 +504,23 @@ export function sendMessage(
     .finally(() => appAtomRegistry.update(inFlight, (count) => count - 1));
 }
 
-/** Marks the thread seen so its row stops showing an unseen completion. */
-export function visitThread(input: {
-  readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
-}) {
-  return runAtomCommand(
-    appAtomRegistry,
-    threadEnvironment.visit,
-    {
-      environmentId: input.environmentId,
-      input: { threadId: input.threadId, visitedAt: new Date().toISOString(), opened: true },
-    },
-    { reportFailure: false },
-  );
-}
+/** While mounted, the thread counts as viewed, so a result that lands on screen is not unseen. */
+export const threadVisitTracker = createThreadVisitTracker({
+  threadOpens: appThreadOpens,
+  threadShellAtom: Atom.family((ref: ScopedThreadRef) =>
+    Atom.make((get) => {
+      const shell = get(environmentThreadShells.threadShellAtom(ref));
+      if (shell === null) return null;
+      return { ...shell, wokeAt: threadWokeAt(shell, { now: new Date().toISOString() }) };
+    }).pipe(Atom.withLabel(`nitro-thread-visit-shell:${scopedThreadKey(ref)}`)),
+  ),
+  sessionGenerationAtom: environmentCatalog.sessionGenerationAtom,
+  visit: threadEnvironment.visit,
+  viewingAtom: Atom.make((get) => {
+    get.addFinalizer(onAppStateChange((state) => get.setSelf(state === "active")));
+    return currentAppState() === "active";
+  }).pipe(Atom.withLabel("nitro-app-viewed")),
+});
 
 /**
  * Starts a thread's subscription before its screen mounts, so the first page is on its way while

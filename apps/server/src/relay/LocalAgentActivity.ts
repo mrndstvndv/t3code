@@ -10,7 +10,10 @@ import {
   androidRowExpiresAt,
 } from "@t3tools/shared/agentActivity/android";
 import { makeAggregateState } from "@t3tools/shared/agentActivity/aggregate";
-import { isExpiredAgentActivityState } from "@t3tools/shared/agentActivity/payloads";
+import {
+  isExpiredAgentActivityState,
+  isTerminalPhase,
+} from "@t3tools/shared/agentActivity/payloads";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Digest from "effect/crypto/Digest";
@@ -35,21 +38,44 @@ export class LocalAgentActivity extends Context.Service<
     readonly publish: (
       threadId: ThreadId,
       state: RelayAgentActivityState | null,
+      read: ThreadReadState,
+    ) => Effect.Effect<void>;
+    /** Moves a published thread's read watermark; marking it unread moves it back. */
+    readonly recordVisit: (
+      threadId: ThreadId,
+      lastVisitedAt: DateTime.Utc | null,
     ) => Effect.Effect<void>;
     /** Current rows first, then the full row list after every change. */
-    readonly rows: Stream.Stream<ReadonlyArray<RelayAgentActivityState>>;
+    readonly rows: Stream.Stream<ReadonlyArray<LocalActivityRow>>;
   }
 >()("t3/relay/LocalAgentActivity") {}
+
+interface ThreadReadState {
+  readonly completedAt: DateTime.Utc | null;
+  readonly lastVisitedAt: DateTime.Utc | null;
+}
+
+export interface LocalActivityRow extends ThreadReadState {
+  readonly state: RelayAgentActivityState;
+}
+
+function isViewedResult({ state, completedAt, lastVisitedAt }: LocalActivityRow): boolean {
+  return (
+    isTerminalPhase(state) &&
+    completedAt !== null &&
+    lastVisitedAt !== null &&
+    DateTime.isGreaterThanOrEqualTo(lastVisitedAt, completedAt)
+  );
+}
 
 export const layer = Layer.effect(
   LocalAgentActivity,
   Effect.gen(function* () {
-    const rows = yield* SubscriptionRef.make<ReadonlyMap<ThreadId, RelayAgentActivityState>>(
-      new Map(),
-    );
+    const rows = yield* SubscriptionRef.make<ReadonlyMap<ThreadId, LocalActivityRow>>(new Map());
     const publish = Effect.fn("LocalAgentActivity.publish")(function* (
       threadId: ThreadId,
       state: RelayAgentActivityState | null,
+      read: ThreadReadState,
     ) {
       const nowMs = (yield* DateTime.now).epochMilliseconds;
       yield* SubscriptionRef.update(rows, (current) => {
@@ -57,16 +83,34 @@ export const layer = Layer.effect(
         if (state === null) {
           next.delete(threadId);
         } else {
-          next.set(threadId, state);
+          // A visit can land while the publisher still holds an older read of the thread.
+          const known = current.get(threadId)?.lastVisitedAt ?? null;
+          const lastVisitedAt =
+            known !== null && read.lastVisitedAt !== null
+              ? DateTime.max(known, read.lastVisitedAt)
+              : (read.lastVisitedAt ?? known);
+          next.set(threadId, { state, completedAt: read.completedAt, lastVisitedAt });
         }
         for (const [id, row] of next) {
-          if (isExpiredAgentActivityState(row, nowMs)) next.delete(id);
+          if (isExpiredAgentActivityState(row.state, nowMs)) next.delete(id);
         }
         return next;
       });
     });
+    const recordVisit = Effect.fn("LocalAgentActivity.recordVisit")(function* (
+      threadId: ThreadId,
+      lastVisitedAt: DateTime.Utc | null,
+    ) {
+      yield* SubscriptionRef.updateSome(rows, (current) => {
+        const row = current.get(threadId);
+        return row === undefined
+          ? Option.none()
+          : Option.some(new Map(current).set(threadId, { ...row, lastVisitedAt }));
+      });
+    });
     return LocalAgentActivity.of({
       publish,
+      recordVisit,
       rows: SubscriptionRef.changes(rows).pipe(Stream.map((current) => [...current.values()])),
     });
   }),
@@ -91,9 +135,10 @@ function encodeActivityRows(aggregate: RelayAgentActivityAggregateState | null):
  * Turns each row list into the Android data map a device would receive, alerting only when a
  * row newly needs attention or finishes. The first list is a baseline and never alerts; an
  * empty list after it counts as an empty card, so the next attention or finish still alerts.
+ * A viewed result leaves the card but still counts as delivered, so it never alerts again.
  */
 export function makeAndroidActivityEvents(
-  activeRows: Stream.Stream<ReadonlyArray<RelayAgentActivityState>>,
+  activeRows: Stream.Stream<ReadonlyArray<LocalActivityRow>>,
   options: { readonly live: boolean; readonly notify: boolean },
 ): Stream.Stream<Record<string, string>, never, Digest.Digest> {
   const preferences: RelayAgentAwarenessPreferences = {
@@ -110,11 +155,17 @@ export function makeAndroidActivityEvents(
       // Untraced: one step per emission would flood spans.
       Effect.fnUntraced(function* (
         previous: RelayAgentActivityAggregateState | null | undefined,
-        states: ReadonlyArray<RelayAgentActivityState>,
+        rows: ReadonlyArray<LocalActivityRow>,
       ) {
         const digest = yield* Digest.Digest;
         const nowMs = (yield* DateTime.now).epochMilliseconds;
-        const aggregate = makeAggregateState({ activeStates: states, terminalState: null, nowMs });
+        const aggregateOf = (included: ReadonlyArray<LocalActivityRow>) =>
+          makeAggregateState({
+            activeStates: included.map((row) => row.state),
+            terminalState: null,
+            nowMs,
+          });
+        const aggregate = aggregateOf(rows);
         const alert =
           options.notify && previous !== undefined && aggregate !== null
             ? androidAlertForAggregate({
@@ -124,7 +175,7 @@ export function makeAndroidActivityEvents(
                 nowMs,
               })
             : null;
-        const shown = options.live ? aggregate : null;
+        const shown = options.live ? aggregateOf(rows.filter((row) => !isViewedResult(row))) : null;
         const data: Record<string, string> = {
           t3_kind: "agent_activity",
           updated_at: String(nowMs),

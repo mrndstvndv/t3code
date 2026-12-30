@@ -669,7 +669,10 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
       readonly state: RelayAgentActivityState | null;
       readonly reason: string;
     }) {
-      yield* localActivity.publish(threadId, input.state);
+      yield* localActivity.publish(threadId, input.state, {
+        completedAt: threadShell?.latestRunCompletedAt ?? null,
+        lastVisitedAt: threadShell?.lastVisitedAt ?? null,
+      });
       if (!relayConfig) return;
       if (cachedRelayClient === undefined) {
         cachedRelayClient = yield* makeRelayClient(relayConfig);
@@ -1193,6 +1196,14 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
       yield* forkParked(
         Stream.runForEach(threads.streamReactorEvents("withTurnItems"), (event) => {
           const threadId = eventThreadId(event);
+          // Only the local card follows views. Republishing here could re-alert a dismissed result.
+          if (
+            event.type === "thread.visited" ||
+            event.type === "thread.visit-recorded" ||
+            event.type === "thread.marked-unread"
+          ) {
+            return localActivity.recordVisit(threadId, event.payload.lastVisitedAt);
+          }
           if (!shouldPublishAgentAwarenessEvent(event, isForegroundItem(event))) {
             return Effect.void;
           }
