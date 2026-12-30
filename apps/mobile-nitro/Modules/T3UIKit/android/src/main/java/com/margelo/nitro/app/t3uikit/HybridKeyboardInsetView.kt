@@ -5,10 +5,15 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
@@ -19,6 +24,8 @@ import com.margelo.nitro.renderer.NativeView
 import com.margelo.nitro.renderer.NitroViewGroup
 import com.margelo.nitro.renderer.ViewOperations
 import com.margelo.nitro.renderer.ViewState
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -51,11 +58,12 @@ private constructor(
   }
 }
 
-private class KeyboardInsetHostView(context: Context) : NitroViewGroup(context) {
+internal class KeyboardInsetHostView(context: Context) : NitroViewGroup(context) {
   private val density = context.resources.displayMetrics.density
   private val scrollToEndSizePx = (40 * density).roundToInt()
   private val scrollToEndThresholdPx = (320 * density).roundToInt()
   private val scrollToEndMarginPx = (16 * density).roundToInt()
+  private val releaseDragPx = 16 * density
   private val scrollToEndButton = makeScrollToEndButton(context)
   private var scrollToEndShown = false
 
@@ -208,21 +216,82 @@ private class KeyboardInsetHostView(context: Context) : NitroViewGroup(context) 
     }
   }
 
-  // How far the bottom accessory (the composer, always the last riding child) reaches up from this
-  // view's bottom edge at rest, from its top edge so the gap it floats above counts too. Earlier
-  // overlays such as the browser preview are anchored to the top and cover no list end.
-  private fun bottomOverlayReachPx(): Int {
-    for (i in childCount - 1 downTo 0) {
-      val child = getChildAt(i)
-      if (child.visibility == View.GONE || !isRiding(child)) continue
-      return if (child.bottom > height / 2) height - child.top else 0
+  /** A page that only scrolls, unlike a chat or a screen whose composer rides on the keyboard. */
+  private val isPage: Boolean
+    get() = !anchorsToEnd && (0 until childCount).none { isRiding(getChildAt(it)) }
+
+  fun releaseKeyboard() {
+    val focus = rootView.findFocus()?.takeIf { it.onCheckIsTextEditor() } ?: return
+    focus.clearFocus()
+    ContextCompat.getSystemService(context, InputMethodManager::class.java)
+      ?.hideSoftInputFromWindow(windowToken, 0)
+  }
+
+  private var touchX = 0f
+  private var touchY = 0f
+  private var mayRelease = false
+
+  // Watched here rather than intercepted, so rows, the list and a sheet still get every touch.
+  override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+    when (event.actionMasked) {
+      MotionEvent.ACTION_DOWN -> {
+        touchX = event.x
+        touchY = event.y
+        mayRelease = imeWindowPx > navWindowPx && isPage && !scrollsText(touchX, touchY)
+      }
+      MotionEvent.ACTION_MOVE -> {
+        val dragged = abs(event.y - touchY)
+        if (mayRelease && dragged > releaseDragPx && dragged > abs(event.x - touchX)) {
+          mayRelease = false
+          releaseKeyboard()
+        }
+      }
+      MotionEvent.ACTION_UP -> {
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        if (mayRelease && hypot(event.x - touchX, event.y - touchY) <= slop && isEmptyAt(touchX, touchY)) {
+          releaseKeyboard()
+        }
+        mayRelease = false
+      }
+      MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> mayRelease = false
     }
-    return 0
+    return super.dispatchTouchEvent(event)
+  }
+
+  private fun scrollsText(x: Float, y: Float): Boolean =
+    viewsAt(x, y).any { it is EditText && (it.canScrollVertically(1) || it.canScrollVertically(-1)) }
+
+  private fun isEmptyAt(x: Float, y: Float): Boolean =
+    viewsAt(x, y).none { it.isClickable || it is EditText }
+
+  /** The views under a point, outermost first. */
+  private fun viewsAt(x: Float, y: Float): List<View> {
+    val found = ArrayList<View>()
+    var group: ViewGroup? = this
+    var localX = x
+    var localY = y
+    while (group != null) {
+      val parent = group
+      group = null
+      for (index in parent.childCount - 1 downTo 0) {
+        val child = parent.getChildAt(index)
+        val childX = localX + parent.scrollX - child.x
+        val childY = localY + parent.scrollY - child.y
+        if (child.visibility != View.VISIBLE || childX < 0 || childY < 0 || childX >= child.width || childY >= child.height) {
+          continue
+        }
+        found += child
+        localX = childX
+        localY = childY
+        group = child as? ViewGroup
+        break
+      }
+    }
+    return found
   }
 
   private fun applyInsetsToChildren() {
     syncBoundList()
-    val overlayReach = bottomOverlayReachPx()
     imeBottomPx = keyboardLiftPx()
     val translation = -imeBottomPx.toFloat()
 
@@ -231,7 +300,10 @@ private class KeyboardInsetHostView(context: Context) : NitroViewGroup(context) 
       val child = getChildAt(i)
       if (isRiding(child)) {
         child.translationY = translation
-        coveredPx = max(coveredPx, height - child.top + imeBottomPx)
+        // A child floating nearer the top rides the keyboard too, but covers none of the list's end.
+        if (height - child.bottom < child.top) {
+          coveredPx = max(coveredPx, height - child.top + imeBottomPx)
+        }
       }
     }
     // Content placed part-way down keeps that place in the space the composer and keyboard leave.
@@ -245,16 +317,18 @@ private class KeyboardInsetHostView(context: Context) : NitroViewGroup(context) 
       }
     }
 
-    // Pad the list's end up to the composer's lifted top edge so the newest row rests above it.
-    boundList?.setExtraBottomPaddingPx(overlayReach + imeBottomPx)
+    // The list runs under the composer to the bottom edge, so its padding starts at the composer's
+    // top edge. The composer's height alone leaves out the navigation inset it rests above.
+    val listBottom = max(coveredPx, imeBottomPx)
+    boundList?.setExtraBottomPaddingPx(listBottom)
 
-    positionScrollToEndButton(overlayReach)
+    positionScrollToEndButton(listBottom)
   }
 
-  private fun positionScrollToEndButton(overlayReach: Int) {
+  private fun positionScrollToEndButton(listBottom: Int) {
     if (width <= 0 || height <= 0) return
     val left = width - scrollToEndSizePx - scrollToEndMarginPx
-    val bottomClearance = overlayReach + imeBottomPx + (12 * density).roundToInt()
+    val bottomClearance = listBottom + (12 * density).roundToInt()
     val top = (height - bottomClearance - scrollToEndSizePx).coerceAtLeast(0)
     scrollToEndButton.measure(
       MeasureSpec.makeMeasureSpec(scrollToEndSizePx, MeasureSpec.EXACTLY),
@@ -321,5 +395,14 @@ private class KeyboardInsetHostView(context: Context) : NitroViewGroup(context) 
       child.layout(x, y, x + child.measuredWidth, y + child.measuredHeight)
     }
     applyInsetsToChildren()
+  }
+
+  companion object {
+    /** The page a view is on, or null on a screen with a composer. */
+    fun pageAround(view: View): KeyboardInsetHostView? =
+      generateSequence(view.parent) { it.parent }
+        .filterIsInstance<KeyboardInsetHostView>()
+        .firstOrNull()
+        ?.takeIf { it.isPage }
   }
 }
